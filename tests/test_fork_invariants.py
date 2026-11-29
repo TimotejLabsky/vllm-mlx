@@ -5049,3 +5049,56 @@ def test_181_image_cap_follows_the_encode_not_the_bytes():
     assert np.array_equal(grid(4096, (640, 480)), grid(0, (640, 480)))
     a, b = grid(4096, (3000, 3000)), grid(1024, (3000, 3000))
     assert key(a)[1] != key(b)[1]
+
+
+# ------- #158 parallel tool results reach the template in call order
+
+
+def _158_messages():
+    call = lambda i: {  # noqa: E731
+        "id": i,
+        "type": "function",
+        "function": {"name": "read", "arguments": "{}"},
+    }
+    return [
+        {"role": "user", "content": "read both"},
+        {"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]},
+        {"role": "tool", "tool_call_id": "b", "content": "B-content"},
+        {"role": "tool", "tool_call_id": "a", "content": "A-content"},
+    ]
+
+
+def test_158_prepare_orders_tool_results_before_ids_are_lost():
+    """A client returns parallel results in completion order; templates that
+    render no id pair them with calls by position. The sort must run before
+    ``extract_multimodal_content``: on a non-native route that step rewrites
+    each result to user text, after which nothing can be ordered."""
+    import vllm_mlx.server as srv
+
+    for native in (True, False):
+        engine = SimpleNamespace(
+            is_mllm=False,
+            preserve_native_tool_format=native,
+            use_harmony_rendering=False,
+        )
+        messages, *_ = srv._prepare_chat_messages(engine, _158_messages())
+        rendered = "\n".join(str(m.get("content")) for m in messages)
+        assert rendered.index("A-content") < rendered.index("B-content"), native
+
+    mllm = SimpleNamespace(
+        is_mllm=True, preserve_native_tool_format=True, use_harmony_rendering=False
+    )
+    messages, *_ = srv._prepare_chat_messages(mllm, _158_messages())
+    assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["a", "b"]
+
+
+def test_158_responses_path_orders_too():
+    """/v1/responses converts through its own extract_multimodal_content call,
+    not _prepare_chat_messages."""
+    import inspect
+
+    import vllm_mlx.server as srv
+
+    src = inspect.getsource(srv)
+    assert src.count("order_tool_results(") >= 2
+    assert "order_tool_results(chat_request.messages)" in src

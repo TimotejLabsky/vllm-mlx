@@ -4306,6 +4306,20 @@ Streaming hard-coded `end_turn`/`tool_use` and never reported `input_tokens`, so
 
 **Verification:** `test_157_no_text_only_filter_ignores_audio`, a source scan for any `X.images and/or X.videos:` test that never looks at audio. It flags exactly this line on the old tree. Driving the closure model-free costs more than the pin is worth.
 
+## 158. `patch: tool-result-call-order` — parallel tool results reach the template in the order of their calls (port of oMLX #5012)
+
+**Files:** `vllm_mlx/api/tool_result_order.py` (new, fork-owned), `vllm_mlx/server.py` (`_prepare_chat_messages`, `create_response`: one call each), `tests/test_tool_result_order.py` (new, 12), `tests/test_fork_invariants.py` (+2).
+
+**Bug.** An agent that runs tool calls in parallel returns the results in the order they finished, each with its own id (Claude Code does this for `Read`/`Grep`/`Glob`). `anthropic_adapter._convert_message` appends `tool_result` blocks in source order and nothing later sorts them. Qwen templates render a result as a `<tool_response>` body without the id, and non-native routes rewrite it to `[Tool Result (id)]` user text, so the model pairs results with calls by position: two swapped results are each attributed to the other call. Found by reading oMLX #5012 (its issue #4999 has the two-file repro); not observed in captured prod traffic, frequency unmeasured.
+
+**Fix.** `order_tool_results` puts every run of two or more consecutive `role="tool"` messages into the order of the `tool_calls` of the nearest earlier assistant turn(s). It steps over user/system messages between the calls and the run (an Anthropic user turn with text beside its results converts to a user message followed by the results) and never crosses another tool run. Results with an unknown or empty id follow the matched ones in arrival order. Messages are only moved; the input list is returned as is when nothing moves. It runs at the top of `_prepare_chat_messages` (chat completions and `/v1/messages`) and before `/v1/responses`' own `extract_multimodal_content`, in both cases before the conversion that drops ids on non-native routes. `VLLM_MLX_TOOL_RESULT_ORDER=0` turns it off.
+
+**Cache effect.** The order is a pure function of the request, so a conversation renders the same prompt on every turn and prefix reuse holds. A conversation that was in flight across the deploy and has an out-of-order run in its history misses once from that run on.
+
+**Verification:** 12 unit tests (swapped pair, already ordered / single / no calls returns the same list, unknown ids, two runs, text turn + call turns, pydantic messages, the env switch, the Claude Code shape through `anthropic_to_openai` with and without user text); `test_158_*` pin both call sites, native, non-native and MLLM. `test_158_prepare_*` is red with the switch off. Real server (`scripts/fork/e2e_tool_result_order.py`, Studio prod venv, Qwen3.5-4B-4bit hybrid, spare port, T=0): two parallel `read_file` results sent back b-before-a. Switch off: both `/v1/chat/completions` and `/v1/messages` answer `a=BANANA-7731; b=APPLE-2048` (the bug, reproduced). Armed: both answer `a=APPLE-2048; b=BANANA-7731`; no traceback in either log.
+
+**Upstreaming:** candidate PR to waybarrios (the adapter has the same source-order append).
+
 ## 159. `patch: mllm-drafter-qwen` — the external MTP drafter runs on Qwen targets, fails loudly, and survives the thinking budget
 
 **Files:** `vllm_mlx/mllm_batch_generator.py` (`install_mtp_mllm`), `vllm_mlx/constrained/thinking_processor.py` (`speculation_mask_ids`), `tests/test_mllm_drafter_159.py`, `tests/test_fork_invariants.py`.
