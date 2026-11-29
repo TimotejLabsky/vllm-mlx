@@ -3371,7 +3371,7 @@ class TestChunkedPrefillCacheHandling:
         assert stored[1].keys.shape[2] == 10
         assert stored[1].keys.reshape(-1).tolist() == list(range(1, 11))
 
-    def _queue_interleaved(self, gen, request_id, tokens, *, logits_processors=None):
+    def _run_interleaved(self, gen, request_id, tokens, max_steps=20):
         from vllm_mlx.mllm_batch_generator import MLLMBatchRequest
 
         req = MLLMBatchRequest(uid=len(request_id), request_id=request_id, prompt="x")
@@ -3379,17 +3379,8 @@ class TestChunkedPrefillCacheHandling:
         req.is_text_only = True
         req.temperature = 0.0
         req.top_p = 1.0
-        req.logits_processors = logits_processors
         gen.active_batch = None
         gen.unprocessed_requests.append(req)
-        return req
-
-    def _run_interleaved(
-        self, gen, request_id, tokens, max_steps=20, *, logits_processors=None
-    ):
-        req = self._queue_interleaved(
-            gen, request_id, tokens, logits_processors=logits_processors
-        )
         for _ in range(max_steps):
             gen._next()
             if gen._partial is None and req not in gen.unprocessed_requests:
