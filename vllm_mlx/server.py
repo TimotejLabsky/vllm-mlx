@@ -110,6 +110,7 @@ from .api.models import (
     VideoUrl,  # noqa: F401
 )
 from .api.prompt_canonicalize import canonicalize_system_messages
+from .api.tool_result_order import order_tool_results
 from .api.responses_models import (
     ResponseCompletedEvent,
     ResponseContentPartAddedEvent,
@@ -346,6 +347,8 @@ def _prepare_chat_messages(
     """Normalize messages and collect media once for both stream/non-stream paths."""
     _validate_remote_media_urls(request_messages)
     validate_media_shape(request_messages)
+    # Fork #158: before any conversion drops or rewrites tool_call_id.
+    request_messages = order_tool_results(request_messages)
 
     # (#181) per request on a --vision-unified route; engine.is_mllm elsewhere
     is_mllm = request_is_mllm(engine, request_messages)
@@ -3313,7 +3316,7 @@ def _prepare_responses_request(
         _validate_remote_media_urls(chat_request.messages)
 
     messages, images, videos, audios = extract_multimodal_content(
-        chat_request.messages,
+        order_tool_results(chat_request.messages),  # fork #158
         preserve_native_format=engine.preserve_native_tool_format,
     )
     messages = canonicalize_system_messages(messages)
