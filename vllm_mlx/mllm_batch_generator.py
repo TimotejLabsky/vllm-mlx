@@ -176,6 +176,22 @@ class PrefillAbortedError(Exception):
         super().__init__(f"Prefill aborted for request {request_id}")
 
 
+def _first_subsequence(tokens: List[int], seq: Tuple[int, ...]) -> Optional[int]:
+    """Index of the first occurrence of ``seq`` in ``tokens`` (#183)."""
+    if not seq:
+        return None
+    first, m = seq[0], len(seq)
+    i = 0
+    while True:
+        try:
+            i = tokens.index(first, i)
+        except ValueError:
+            return None
+        if m == 1 or tuple(tokens[i : i + m]) == seq:
+            return i
+        i += 1
+
+
 def _cache_eval_tensors(cache: List[Any]) -> List[Any]:
     """Return realized tensors that break lazy cache graphs between chunks."""
     tensors: List[Any] = []
@@ -1586,14 +1602,105 @@ class MLLMBatchGenerator:
         return mx.concatenate(deltas, axis=0)
 
     def _prefill_checkpoint_plan(self, input_ids, cache_list):
-        """Return ``(token_count, key)`` for a non-rewindable prompt cache."""
+        """Return ``(token_count, key)`` for a non-rewindable prompt cache.
+
+        (#183) The checkpoint sits at the end of the system prefix: the start
+        of the first user turn, the prefix every new conversation on the same
+        system prompt and tools shares. A non-rewindable entry (recurrent
+        state, a wrapped sliding window) cannot be trimmed back to it, so
+        without this cut a second session with a different first question
+        reuses nothing (Inkling 2: every layer carries short-conv state).
+
+        The cold request continues from a clone of the stored checkpoint, so
+        a later hit replays exactly the computation the cold request ran.
+        The full prompt state and its final logits are still stored after
+        prefill, for exact re-sends and follow-up turns.
+        """
         if self.prefix_cache is None or not self._needs_prefill_checkpoint(cache_list):
             return None, None
-        # Hybrid recurrent state cannot be replayed from a numerically exact
-        # mid-prompt split on every backend. Store the full prompt state and
-        # its final logits instead; exact hits can then start generation
-        # without replaying or rewinding recurrent state.
-        return None, None
+        token_ids = input_ids.reshape(-1).tolist()
+        boundary = self._system_prefix_boundary(token_ids)
+        if boundary is None or boundary >= len(token_ids):
+            return None, None
+        config = getattr(self.prefix_cache, "_config", None)
+        if boundary < getattr(config, "min_prefix_tokens", 1):
+            return None, None
+        key = token_ids[:boundary]
+        try:
+            if key in self.prefix_cache:
+                return None, None
+        except TypeError:
+            pass
+        return boundary, key
+
+    def _publish_prompt_after_hit(self, req, request_cache, last_logits) -> bool:
+        """(#183) Store a hybrid prompt that resumed from a prefix hit.
+
+        Same publication as the cold-miss branch (full prompt + raw last
+        logits, cancellation-guarded); a no-op for rewindable caches, whose
+        completion store already trims back to the prompt."""
+        key = self._prefix_cache_key(req) if self.prefix_cache is not None else None
+        if (
+            key is None
+            or not self._needs_prefill_checkpoint(request_cache)
+            or not callable(getattr(self.prefix_cache, "prepare_store", None))
+        ):
+            return False
+        entry = self.prefix_cache.prepare_store(
+            key, request_cache, auxiliary={"last_logits": last_logits}
+        )
+        if entry is None:
+            return False
+        return self._publish_prefill_checkpoint(req.request_id, entry)
+
+    def _system_prefix_boundary(self, token_ids: List[int]) -> Optional[int]:
+        """(#183) Token index where the first user turn starts, or None.
+
+        Families are tried in ``TEMPLATE_MARKERS`` order (the text path's
+        collision-safety order); the first family with a marker past token 0
+        wins, and its earliest marker hit ends the system prefix."""
+        families = getattr(self, "_user_marker_ids", None)
+        if families is None:
+            families = self._user_marker_ids = self._encode_user_markers()
+        for seqs in families:
+            hits = [h for h in (_first_subsequence(token_ids, q) for q in seqs) if h]
+            if hits:
+                return min(hits)
+        return None
+
+    def _encode_user_markers(self) -> Tuple[Tuple[Tuple[int, ...], ...], ...]:
+        """Token ids of each template family's turn markers (#183)."""
+        from .system_kv import TEMPLATE_MARKERS
+
+        processor = getattr(self, "processor", None)
+        tokenizer = getattr(processor, "tokenizer", processor)
+        # A marker that encodes as ordinary text (another family's marker on
+        # this vocabulary) could match prose inside a system prompt; keep only
+        # encodings that start with a special/added token when those are known.
+        special: set = set()
+        try:
+            special.update(int(i) for i in getattr(tokenizer, "all_special_ids", ()))
+            added = getattr(tokenizer, "get_added_vocab", None)
+            if callable(added):
+                special.update(int(i) for i in added().values())
+        except Exception:
+            special = set()
+        families = []
+        for _family, markers, _gen in TEMPLATE_MARKERS:
+            seqs = []
+            for marker in markers:
+                try:
+                    try:
+                        ids = tokenizer.encode(marker, add_special_tokens=False)
+                    except TypeError:
+                        ids = tokenizer.encode(marker)
+                except Exception:
+                    continue
+                if ids and (not special or int(ids[0]) in special):
+                    seqs.append(tuple(int(i) for i in ids))
+            if seqs:
+                families.append(tuple(seqs))
+        return tuple(families)
 
     def _publish_prefill_checkpoint(
         self, request_id: str, checkpoint_entry: Any
@@ -2336,6 +2443,12 @@ class MLLMBatchGenerator:
                         logits = None  # (#105) not held across the next row's prefill
 
                         sampled, logprobs = _sample_first_token(req, last_logits)
+
+                        # (#183) A hybrid cache cannot be rewound after
+                        # generation, so the completion store skips it: store
+                        # the extended prompt now, as the miss branch does, or
+                        # the next turn falls back to the entry restored here.
+                        self._publish_prompt_after_hit(req, request_cache, last_logits)
 
                         first_tokens.append(sampled.item())
                         all_logprobs.append(logprobs.squeeze(0))
