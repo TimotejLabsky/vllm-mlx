@@ -5102,3 +5102,40 @@ def test_158_responses_path_orders_too():
     src = inspect.getsource(srv)
     assert src.count("order_tool_results(") >= 2
     assert "order_tool_results(chat_request.messages)" in src
+
+
+def test_183_mllm_hybrid_prompt_checkpoints_the_system_prefix():
+    """A non-rewindable MLLM prompt cache (Inkling 2: short-conv state in
+    every layer) must checkpoint the start of the first user turn during
+    prefill. Upstream's plan returns ``(None, None)`` for hybrids, and #843 /
+    #871 cut only at the conversation boundary near the prompt's end; either
+    one taken in a rebase makes every new session pay the full system-prompt
+    prefill again."""
+    import threading
+    from unittest.mock import MagicMock
+
+    import mlx.core as mx
+    from mlx_lm.models.cache import ArraysCache, KVCache
+
+    from vllm_mlx.memory_cache import MemoryAwarePrefixCache, MemoryCacheConfig
+    from vllm_mlx.mllm_batch_generator import MLLMBatchGenerator
+    from vllm_mlx.system_kv import TEMPLATE_MARKERS
+
+    assert ("inkling", ("<|message_user|>",), "<|message_model|>") in TEMPLATE_MARKERS
+
+    class Tok:
+        all_special_ids = [200000]
+
+        def encode(self, text, add_special_tokens=True):
+            return [200000] if text == "<|message_user|>" else []
+
+    gen = MLLMBatchGenerator.__new__(MLLMBatchGenerator)
+    gen._prefix_checkpoint_lock = threading.Lock()
+    gen.processor = MagicMock(tokenizer=Tok())
+    gen.prefix_cache = MemoryAwarePrefixCache(
+        MagicMock(), MemoryCacheConfig(max_memory_mb=1, min_prefix_tokens=4)
+    )
+    system = list(range(1, 300))
+    prompt = mx.array([system + [200000, 5, 6, 7]])
+    hybrid = [ArraysCache(size=1), KVCache()]
+    assert gen._prefill_checkpoint_plan(prompt, hybrid) == (len(system), system)

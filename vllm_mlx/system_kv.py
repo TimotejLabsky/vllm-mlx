@@ -273,6 +273,7 @@ TEMPLATE_MARKERS = (
      "<|start_header_id|>assistant<|end_header_id|>"),
     ("glm4", ("<|user|>",), "<|assistant|>"),
     ("harmony", ("<|start|>user<|message|>",), "<|start|>assistant"),
+    ("inkling", ("<|message_user|>",), "<|message_model|>"),
     ("mistral", ("[INST]",), "[/INST]"),
 )
 
