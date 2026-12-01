@@ -5172,3 +5172,20 @@ def test_184_persisted_entries_record_class_paths_for_foreign_caches(tmp_path):
         object(), mc.MemoryCacheConfig(max_memory_mb=10, min_prefix_tokens=1)
     )
     assert fresh.load_from_disk(str(tmp_path)) == 1
+
+
+def test_185_dflash_drafter_runs_the_block_driver_and_guards_finishing_rows():
+    """The MLLM scheduler must route a dflash drafter to the block driver (the
+    MTP driver drafts one token and cannot run it), and a round must never run
+    when a row finishes on its pending token: the base path stores that row's
+    cache, which must not hold drafts committed after the stop."""
+    import inspect
+
+    from vllm_mlx import mllm_dspark, mllm_scheduler
+
+    sched = inspect.getsource(mllm_scheduler)
+    assert 'getattr(self, "draft_kind", None) == "dflash"' in sched
+    assert "install_dspark_mllm(" in sched
+    step = inspect.getsource(mllm_dspark.install_dspark_mllm)
+    assert "any(t in batch_gen.stop_tokens for t in pending)" in step
+    assert 'reason = "finishing_row"' in step

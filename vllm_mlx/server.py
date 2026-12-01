@@ -4560,9 +4560,10 @@ def load_model(
         raise ValueError("MLLM draft models require force_mllm/--mllm")
     if default_mllm_draft and not mllm_draft_model:
         raise ValueError("default_mllm_draft requires an MLLM draft model")
-    if mllm_draft_model and use_batching and mllm_draft_kind != "mtp":
+    if mllm_draft_model and use_batching and mllm_draft_kind not in ("mtp", "dflash"):
         raise ValueError(
-            "Continuous-batching MLLM draft models require mllm_draft_kind='mtp'"
+            "Continuous-batching MLLM draft models require mllm_draft_kind='mtp' "
+            "or 'dflash' (#185)"
         )
     if mllm_draft_block_size is not None and mllm_draft_block_size <= 0:
         raise ValueError("MLLM draft block size must be a positive integer")
