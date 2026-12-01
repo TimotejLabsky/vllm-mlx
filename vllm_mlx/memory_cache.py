@@ -958,6 +958,16 @@ def _quantize_cache(cache: list[Any], bits: int = 8, group_size: int = 64) -> li
     return quantized
 
 
+def _persistable_auxiliary(auxiliary: dict[str, Any] | None) -> dict[str, Any]:
+    """The mx-array values of an entry's auxiliary data (#184): what
+    ``save_to_disk`` writes to the entry's ``_aux`` sidecar."""
+    if not auxiliary:
+        return {}
+    import mlx.core as mx
+
+    return {k: v for k, v in auxiliary.items() if isinstance(v, mx.array)}
+
+
 def _dequantize_cache(cache: list[Any]) -> list[Any]:
     """Dequantize _QuantizedCacheWrapper layers and copy non-quantized layers.
 
@@ -2005,7 +2015,8 @@ class MemoryAwarePrefixCache:
         os.makedirs(real_dir, exist_ok=True)
 
         try:
-            from mlx_lm.models.cache import save_prompt_cache
+            # (#184) mlx-lm's format for mlx-lm caches, the fork's otherwise.
+            from .prompt_cache_io import save_prompt_cache_any
         except ImportError:
             logger.warning("[cache_persist] mlx_lm not available, cannot save")
             return False
@@ -2033,6 +2044,7 @@ class MemoryAwarePrefixCache:
 
         saved = 0
         swaps: list[tuple[str, str]] = []
+        stale_aux: list[str] = []
         for i, (tokens_key, entry) in enumerate(self._entries.items()):
             entry_path = os.path.join(real_dir, f"entry_{i}.tmp.safetensors")
             try:
@@ -2045,10 +2057,10 @@ class MemoryAwarePrefixCache:
                     if any(isinstance(c, _QuantizedCacheWrapper) for c in entry.cache)
                     else entry.cache
                 )
-                save_prompt_cache(
+                fmt = save_prompt_cache_any(
                     entry_path,
                     persist_cache,
-                    metadata={"num_tokens": str(len(tokens_key))},
+                    {"num_tokens": str(len(tokens_key))},
                 )
                 # Save tokens separately (can be 100K+ ints → binary is smaller)
                 tokens_path = os.path.join(real_dir, f"entry_{i}_tokens.tmp.bin")
@@ -2064,11 +2076,27 @@ class MemoryAwarePrefixCache:
                 swaps.append(
                     (tokens_path, os.path.join(real_dir, f"entry_{i}_tokens.bin"))
                 )
+                # (#184) An exact hit on a hybrid replays the stored prompt's
+                # last logits (it cannot trim back one token to recompute
+                # them); without them a reloaded entry serves continuations
+                # only. A sidecar keeps both entry formats untouched.
+                aux_target = os.path.join(real_dir, f"entry_{i}_aux.safetensors")
+                aux_arrays = _persistable_auxiliary(entry.auxiliary)
+                if aux_arrays:
+                    import mlx.core as mx
+
+                    aux_path = os.path.join(real_dir, f"entry_{i}_aux.tmp.safetensors")
+                    mx.save_safetensors(aux_path, aux_arrays)
+                    swaps.append((aux_path, aux_target))
+                else:
+                    stale_aux.append(aux_target)
                 index["entries"].append(
                     {
                         "index": i,
                         "num_tokens": len(tokens_key),
                         "memory_bytes": entry.memory_bytes,
+                        "format": fmt,
+                        "auxiliary": bool(aux_arrays),
                     }
                 )
                 saved += 1
@@ -2089,6 +2117,9 @@ class MemoryAwarePrefixCache:
                 os.remove(index_path)
             for source, target in swaps:
                 os.replace(source, target)
+            for path in stale_aux:  # (#184) never pair old logits with new KV
+                if os.path.exists(path):
+                    os.remove(path)
             index_tmp = index_path + ".tmp.json"
             with open(index_tmp, "w") as f:
                 json.dump(index, f, indent=2)
@@ -2152,7 +2183,7 @@ class MemoryAwarePrefixCache:
             return 0
 
         try:
-            from mlx_lm.models.cache import load_prompt_cache
+            from .prompt_cache_io import load_prompt_cache_any
         except ImportError:
             logger.warning("[cache_persist] mlx_lm not available, cannot load")
             return 0
@@ -2226,10 +2257,20 @@ class MemoryAwarePrefixCache:
                     continue
 
                 # Load KV cache
-                cache = load_prompt_cache(entry_path)
+                cache = load_prompt_cache_any(entry_path, entry_meta.get("format"))
+
+                auxiliary = None
+                if entry_meta.get("auxiliary"):
+                    import mlx.core as mx
+
+                    auxiliary = dict(
+                        mx.load(os.path.join(base_dir, f"entry_{i}_aux.safetensors"))
+                    )
 
                 # Estimate memory
                 memory = estimate_kv_cache_memory(cache)
+                if auxiliary:
+                    memory += sum(int(v.nbytes) for v in auxiliary.values())
 
                 with self._memory_lock:
                     # Check if it fits
@@ -2246,6 +2287,7 @@ class MemoryAwarePrefixCache:
                         tokens=tokens_key,
                         cache=cache,
                         memory_bytes=memory,
+                        auxiliary=auxiliary,
                     )
                     self._entries[tokens_key] = entry
                     self._current_memory += memory

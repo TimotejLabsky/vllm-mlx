@@ -806,6 +806,7 @@ def test_load_rejects_same_arch_different_snapshot_or_quant(tmp_path):
     fake_mlx = types.ModuleType("mlx_lm")
     fake_models = types.ModuleType("mlx_lm.models")
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     fake_cache_mod.load_prompt_cache = lambda path: MagicMock()  # noqa: E731
     fake_mlx.models = fake_models
     fake_models.cache = fake_cache_mod
@@ -861,6 +862,7 @@ def test_save_load_roundtrip_through_provenance_subdir(tmp_path):
     fake_mlx = types.ModuleType("mlx_lm")
     fake_models = types.ModuleType("mlx_lm.models")
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     fake_cache_mod.save_prompt_cache = _fake_save
     fake_cache_mod.load_prompt_cache = lambda path: [MockKVCache(500, 500)]
     fake_mlx.__version__ = getattr(sys.modules.get("mlx_lm"), "__version__", "Unknown")
@@ -922,6 +924,7 @@ def test_both_dirs_present_prefers_provenance_subdir(tmp_path):
     fake_mlx = types.ModuleType("mlx_lm")
     fake_models = types.ModuleType("mlx_lm.models")
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     fake_cache_mod.load_prompt_cache = lambda path: [MockKVCache(500, 500)]
     fake_mlx.models = fake_models
     fake_models.cache = fake_cache_mod
@@ -975,6 +978,7 @@ def test_empty_quant_signature_matches_empty(tmp_path):
     fake_mlx = types.ModuleType("mlx_lm")
     fake_models = types.ModuleType("mlx_lm.models")
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     fake_cache_mod.load_prompt_cache = lambda path: [MockKVCache(500, 500)]
     fake_mlx.models = fake_models
     fake_models.cache = fake_cache_mod
@@ -1028,6 +1032,7 @@ def test_load_warns_on_revision_mismatch(tmp_path, caplog):
     fake_mlx = types.ModuleType("mlx_lm")
     fake_models = types.ModuleType("mlx_lm.models")
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     fake_cache_mod.load_prompt_cache = lambda path: MagicMock()
     fake_mlx.models = fake_models
     fake_models.cache = fake_cache_mod
@@ -1081,6 +1086,7 @@ def test_load_warns_on_quant_mismatch(tmp_path, caplog):
     fake_mlx = types.ModuleType("mlx_lm")
     fake_models = types.ModuleType("mlx_lm.models")
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     fake_cache_mod.load_prompt_cache = lambda path: MagicMock()
     fake_mlx.models = fake_models
     fake_models.cache = fake_cache_mod
@@ -1132,6 +1138,7 @@ def test_runtime_difference_warns_but_still_loads(tmp_path, caplog):
     fake_mlx = types.ModuleType("mlx_lm")
     fake_models = types.ModuleType("mlx_lm.models")
     fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+    fake_cache_mod.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     fake_cache_mod.load_prompt_cache = lambda path: [MockKVCache(500, 500)]
     fake_mlx.models = fake_models
     fake_models.cache = fake_cache_mod

@@ -31,7 +31,9 @@ import shutil
 logger = logging.getLogger(__name__)
 
 _PROVENANCE_DIR = re.compile(r"^[0-9a-f]{16}$")
-_ENTRY_FILE = re.compile(r"^entry_(\d+)(?:\.safetensors|_tokens\.bin)$")
+_ENTRY_FILE = re.compile(
+    r"^entry_(\d+)(?:\.safetensors|_tokens\.bin|_aux\.safetensors)$"
+)
 _TOP_LEVEL_FILE = re.compile(r"^(index\.json|entry_\d+(?:\.safetensors|_tokens\.bin))$")
 
 

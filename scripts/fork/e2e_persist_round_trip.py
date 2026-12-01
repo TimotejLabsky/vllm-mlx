@@ -152,6 +152,8 @@ def main() -> int:
     check("entries were saved", "[cache_persist] SAVED" in text)
     check("entries were loaded back", "[cache_persist] LOADED" in text)
     check("no failed entry saves", "failed to save entry" not in text)
+    # (#184) a failed load is only a warning: the route just starts cold.
+    check("no failed entry loads", "failed to load entry" not in text)
     check("no traceback", "Traceback" not in text)
     leftovers = [
         name
