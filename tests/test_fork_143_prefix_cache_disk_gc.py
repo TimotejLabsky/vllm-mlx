@@ -94,6 +94,7 @@ def test_save_with_fewer_entries_leaves_no_stale_files(tmp_path):
     fake.models = types.ModuleType("mlx_lm.models")
     fake.models.cache = types.ModuleType("mlx_lm.models.cache")
     fake.models.cache.save_prompt_cache = _fake_save
+    fake.models.cache.MockKVCache = MockKVCache  # (#184) stands in for an mlx-lm class
     config = MemoryCacheConfig(max_memory_mb=100, min_prefix_tokens=1)
     cache = MemoryAwarePrefixCache(MagicMock(), config)
     for i in range(3):

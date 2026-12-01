@@ -5139,3 +5139,36 @@ def test_183_mllm_hybrid_prompt_checkpoints_the_system_prefix():
     prompt = mx.array([system + [200000, 5, 6, 7]])
     hybrid = [ArraysCache(size=1), KVCache()]
     assert gen._prefill_checkpoint_plan(prompt, hybrid) == (len(system), system)
+
+
+def test_184_persisted_entries_record_class_paths_for_foreign_caches(tmp_path):
+    """save_to_disk must not hand a cache mlx-lm cannot rebuild to mlx-lm's
+    save_prompt_cache: it drops meta_state and reloads by bare class name, so
+    Inkling 2's mlx-vlm CacheList reloaded 0 entries on every route start."""
+    import os
+
+    import mlx.core as mx
+
+    from vllm_mlx import memory_cache as mc
+    from vllm_mlx.prompt_cache_io import FORK_FORMAT, mlx_lm_round_trips
+
+    vlm_cache = __import__("pytest").importorskip("mlx_vlm.models.cache")
+    kv = vlm_cache.KVCache()
+    kv.update_and_fetch(mx.zeros((1, 1, 3, 4)), mx.zeros((1, 1, 3, 4)))
+    arrays = vlm_cache.ArraysCache(1)
+    arrays[0] = mx.zeros((1, 2))
+    layer = vlm_cache.CacheList(kv, arrays)
+    assert not mlx_lm_round_trips([layer])
+
+    cache = mc.MemoryAwarePrefixCache(
+        object(), mc.MemoryCacheConfig(max_memory_mb=10, min_prefix_tokens=1)
+    )
+    assert cache.store([1, 2, 3], [layer])
+    assert cache.save_to_disk(str(tmp_path))
+    real_dir = os.path.join(str(tmp_path), cache._provenance_hash)
+    _, md = mx.load(os.path.join(real_dir, "entry_0.safetensors"), return_metadata=True)
+    assert md.get("vllm_mlx_format") == FORK_FORMAT
+    fresh = mc.MemoryAwarePrefixCache(
+        object(), mc.MemoryCacheConfig(max_memory_mb=10, min_prefix_tokens=1)
+    )
+    assert fresh.load_from_disk(str(tmp_path)) == 1
