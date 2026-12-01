@@ -681,6 +681,36 @@ def load_mtp_drafter(model_path: str, target_model=None):
     return model
 
 
+def load_dflash_drafter(model_path: str, target_model=None):
+    """(#185) Load a block (DFlash / DSpark) drafter through mlx-vlm.
+
+    ``model_path`` may be the target checkpoint itself when it bundles its
+    drafter (Inkling 2's ``mtp.safetensors``, split in memory by mlx-vlm's
+    ``inkling2_dspark`` splitter) or a standalone drafter checkpoint.
+    """
+    from mlx_vlm.speculative.drafters import (
+        load_drafter,
+        validate_drafter_compatibility,
+    )
+
+    resolved_path = _resolve_mtp_drafter_path(model_path)
+    model, resolved_kind = load_drafter(str(resolved_path), kind="dflash")
+    if resolved_kind != "dflash":
+        raise ValueError(
+            f"Configured dflash drafter resolved to kind {resolved_kind!r}; "
+            "use --mllm-draft-kind with the drafter's own kind"
+        )
+    if target_model is not None:
+        validate_drafter_compatibility(target_model, model, "dflash")
+    logger.info(
+        "Loaded dflash drafter %s (block_size=%s, target_layer_ids=%s)",
+        type(model).__module__,
+        getattr(model.config, "block_size", None),
+        list(getattr(model.config, "target_layer_ids", []) or []),
+    )
+    return model
+
+
 _DRAFT_KWARG_NAMES = ("draft_model", "draft_kind", "draft_block_size")
 
 
@@ -1664,6 +1694,8 @@ class MLXMultimodalLM:
     def _load_draft_model(self):
         if self.draft_kind == "mtp":
             return load_mtp_drafter(self.draft_model_path, target_model=self.model)
+        if self.draft_kind == "dflash":
+            return load_dflash_drafter(self.draft_model_path, target_model=self.model)
 
         from mlx_vlm.utils import load
 

@@ -420,10 +420,23 @@ class MLLMScheduler:
 
             # Install MTP if enabled and language model supports it
             draft_model = getattr(self, "draft_model", None)
-            if draft_model is not None:
+            if (
+                draft_model is not None
+                and getattr(self, "draft_kind", None) == "dflash"
+            ):
+                # (#185) block drafter: one target forward verifies a block.
+                from .mllm_dspark import install_dspark_mllm
+
+                install_dspark_mllm(
+                    self.batch_generator,
+                    draft_model,
+                    draft_block_size=getattr(self, "draft_block_size", None),
+                )
+            elif draft_model is not None:
                 if getattr(self, "draft_kind", None) != "mtp":
                     raise ValueError(
-                        "Continuous-batching assistant drafters require draft_kind='mtp'"
+                        "Continuous-batching assistant drafters require "
+                        "draft_kind='mtp' or 'dflash'"
                     )
                 from .mllm_batch_generator import install_mtp_mllm
 

@@ -548,3 +548,25 @@ Numbers are from the verdict comments on fork issues #111, #113, #114, #115 and 
 
 - **mlx 0.32.4 → 0.32.5 + mlx-vlm 0.7.12 → 0.8.1 (fork issue #145): speed-neutral.** Same-session prod vs candidate: GLM-4.6V 79.3 → 79.4, Qwen3-VL-30B 57.8 → 57.7 (#168 still binds), 14B 37.8 → 37.7, 35B-A3B 100.5 → 100.3, 27B-8bit 21.8 → 22.8 tok/s (different text, so drafter acceptance differs). T=0 unchanged on the vision routes and the 14B classifier set; long free text / reasoning shifted on the 35B and 27B. The #119 re-measurements (batching ceiling, decode-only command-buffer limits, fp16 vs bf16) are now unblocked and NOT yet run.
 - **Capacity note:** two 35B-A3B processes no longer fit together on this box (a spare beside the resident one grew swap by 2.6 GB); 35B spare-port work needs the resident one held out.
+
+### 2026-12-01/02 — Inkling 2's bundled DSpark drafter (#185, fork issue #152 item d)
+
+`mtp.safetensors` in `thinkingmachines/Inkling-2-Mini` is a dflash-kind block drafter (`inkling2_dspark`: 3 layers, block 8, fed by target layers 5/23/41/48), not an MTP head. Ported to the batched MLLM path as `--mllm-draft-kind dflash` (#185).
+
+- **In-process A/B** (`scripts/fork/ab_inkling_dspark.py`, mlx-vlm `stream_generate`, T=0, thinking off, 384 tok, n=2): code 1.22x, refactor 1.32x, JSON 1.36x, prose **0.86x**. 3.37 accepted tokens/round.
+- **Drafter context probe** (`scripts/fork/probe_inkling_dspark_context.py`): the last 64 positions of target features = the full prompt (code 1.44x, JSON 1.38x, 4.9K-token refactor 1.43-1.47x). Only the last position: 1.23-1.43x. So prefill is not captured.
+- **T=0 is not byte-identical**: every first divergence is a near-tie in plain decoding (top-2 logit gap 0.007-0.069), flipped by the 8-token verify forward's rounding. Numeric, not a bug.
+- **Real server** (`scripts/fork/e2e_mllm_dspark.py`, Studio frozen, same requests plain vs drafted; per-request tok/s from the server log, short prompts):
+
+| request | plain | DSpark | ratio |
+|---|---|---|---|
+| code (stream, 400 tok, mostly reasoning) | 21.5 | 23.9 | 1.11x |
+| JSON (stream, 400 tok) | 21.4 | 26.5 | 1.24x |
+| prose (stream, 400 tok) | 21.5 | 17.8 | **0.83x** |
+| JSON non-stream, to completion | 21.5 | 41.7 | **1.94x** |
+| sampled code, T=0.7 | 21.5 | 21.1 | 0.98x |
+| tool call | 19.4 | 22.6 | 1.16x |
+| 2 concurrent (per request) | 11.7 / 14.1 | 20.4 / 19.7 | 1.74x / 1.40x |
+
+  Drafter stats over the run: 1408 rounds, 3.79 tokens/round, 35 % acceptance, 0 errors.
+- **Verdict:** a real lever for structured output and agent turns, a loss on free prose. Not enabled on the route yet. Open: an acceptance-gated per-row switch-off, so prose stops paying for rejected blocks; and a real opencode session.
