@@ -9,6 +9,11 @@ feature branch — read this before changing anything.
 - [`PATCHES.md`](PATCHES.md) — **single source of truth**: every patch with
   rationale, measurements, rebase history, upstreaming status. Update it in the
   same commit as any patch change.
+- [`docs/fork/mlx-loom-plan-2026-12-02.md`](docs/fork/mlx-loom-plan-2026-12-02.md)
+  — **the direction since 2026-12-02**: this fork detaches from upstream and
+  becomes the standalone engine **mlx-loom** (BatchedEngine only, no more
+  rebases). Read its status table before any structural work; until its
+  phase 1 lands, the conventions below still apply.
 - [`docs/fork/`](docs/fork/) — fork design docs and investigations:
   - [`continuous-batching-hybrid-caching.md`](docs/fork/continuous-batching-hybrid-caching.md)
     — why BatchedEngine's stock prefix cache gets zero hits on hybrid
