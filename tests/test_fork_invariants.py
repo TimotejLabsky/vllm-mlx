@@ -5219,3 +5219,28 @@ def test_186_responses_runs_under_the_chat_guards():
     assert "_raise_if_generation_error(output)" in inspect.getsource(
         srv._stream_responses_events
     )
+
+
+def test_187_disconnect_guard_aborts_before_releasing_the_lease():
+    """_disconnect_guard released the engine/model lease immediately but
+    aborted the request 0.5 s later from an unreferenced fire-and-forget
+    task whose failures were logged at debug: the lease went back while the
+    request could still be in the batch, and the abort could be lost.
+    _wait_with_disconnect swallowed every exception of cancelled work."""
+    import inspect
+
+    import vllm_mlx.server as srv
+
+    guard = inspect.getsource(srv._disconnect_guard)
+    assert "_deferred_close_tasks.add(" in guard
+    assert "add_done_callback(_deferred_close_tasks.discard)" in guard
+    assert "await asyncio.sleep(0.5)" in guard  # the Metal-race delay stays
+    # cleanup runs from _release(), after aclose(), never straight in finally
+    close_then_release = guard[guard.index("async def _deferred_close_then_release") :]
+    assert close_then_release.index(".aclose()") < close_then_release.index(
+        "await _release()"
+    )
+    assert "logger.debug" not in guard.split("async def _release")[1]
+    wait = inspect.getsource(srv._wait_with_disconnect)
+    assert "except (asyncio.CancelledError, Exception)" not in wait
+    assert "_pop_request_context(" in inspect.getsource(srv._release_engine_for_request)

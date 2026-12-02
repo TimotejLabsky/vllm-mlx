@@ -6217,6 +6217,13 @@ def _is_client_disconnected(raw_request: Request) -> bool:
     return False
 
 
+# #187: strong references to the deferred close-then-release tasks
+# ``_disconnect_guard`` schedules. The event loop keeps only weak references
+# to tasks, so an unreferenced one can be garbage-collected before it runs —
+# and with it the abort_request that frees the request's batch slot and KV.
+_deferred_close_tasks: set[asyncio.Task] = set()
+
+
 async def _disconnect_guard(
     generator: AsyncIterator[str],
     raw_request: Request,
@@ -6276,6 +6283,8 @@ async def _disconnect_guard(
     last_chunk_at = _t0
     disconnect_task: asyncio.Task | None = None
     anext_task: asyncio.Task | None = None
+    aiter = None
+    generator_done = False  # #187: exhausted or raised, nothing to abort
     try:
         aiter = generator.__aiter__()
         disconnect_task = asyncio.create_task(_wait_disconnect())
@@ -6327,12 +6336,14 @@ async def _disconnect_guard(
                         f"[disconnect_guard] generator exhausted normally, "
                         f"{chunk_count} chunks, elapsed={_elapsed()}"
                     )
+                    generator_done = True
                     break
                 except Exception as exc:
                     logger.error(
                         f"[disconnect_guard] generator raised {type(exc).__name__}: {exc}, "
                         f"after {chunk_count} chunks, elapsed={_elapsed()}"
                     )
+                    generator_done = True
                     break
                 chunk_count += 1
                 last_chunk_at = _time.monotonic()
@@ -6366,26 +6377,81 @@ async def _disconnect_guard(
         # scheduler.step() runs in run_in_executor and may be mid-eval —
         # closing the generator immediately could trigger mlx::core::eval
         # on the main thread concurrently → Metal assertion failure.
+        #
+        # #187: the engine/model lease is released only AFTER that close has
+        # run, never while the request may still sit in the batch, and the
+        # task is strongly referenced so it cannot be collected before it
+        # runs. A generator that already finished has nothing to abort, so
+        # it releases inline as before.
         _gen_to_close = aiter
 
-        async def _deferred_generator_close():
-            await asyncio.sleep(0.5)
+        async def _release():
+            if cleanup is None:
+                return
             try:
-                await _gen_to_close.aclose()
+                result = cleanup()
+                if asyncio.iscoroutine(result):
+                    await result
             except Exception as _exc:
-                logger.debug(
-                    f"[disconnect_guard] deferred aclose raised "
+                logger.warning(
+                    f"[disconnect_guard] lease cleanup raised "
                     f"{type(_exc).__name__}: {_exc}"
                 )
 
-        asyncio.create_task(_deferred_generator_close())
-        if cleanup is not None:
-            result = cleanup()
-            if asyncio.iscoroutine(result):
-                await result
-        logger.info(
-            f"[disconnect_guard] CLEANUP done, {chunk_count} chunks, "
-            f"{heartbeat_count} heartbeats, elapsed={_elapsed()}"
+        async def _deferred_close_then_release():
+            try:
+                await asyncio.sleep(0.5)
+                if _gen_to_close is not None:
+                    await _gen_to_close.aclose()
+            except asyncio.CancelledError:
+                logger.warning(
+                    "[disconnect_guard] deferred aclose cancelled "
+                    "(shutdown?); the request may not have been aborted"
+                )
+                raise
+            except Exception as _exc:
+                logger.warning(
+                    f"[disconnect_guard] deferred aclose raised "
+                    f"{type(_exc).__name__}: {_exc}"
+                )
+            finally:
+                await _release()
+                logger.info(
+                    f"[disconnect_guard] CLEANUP done (after abort), "
+                    f"{chunk_count} chunks, elapsed={_elapsed()}"
+                )
+
+        if generator_done:
+            await _release()
+            logger.info(
+                f"[disconnect_guard] CLEANUP done, {chunk_count} chunks, "
+                f"{heartbeat_count} heartbeats, elapsed={_elapsed()}"
+            )
+        else:
+            _task = asyncio.create_task(_deferred_close_then_release())
+            _deferred_close_tasks.add(_task)
+            _task.add_done_callback(_deferred_close_tasks.discard)
+
+
+async def _await_cancelled_task(task: asyncio.Future, reason: str) -> None:
+    """Await a task we just cancelled (#187).
+
+    Its own CancelledError is expected and swallowed; one aimed at the
+    CURRENT task is re-raised, and anything else the task raised while
+    unwinding is logged instead of silently dropped.
+    """
+    try:
+        await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and getattr(current, "cancelling", lambda: 0)():
+            raise
+    except Exception as exc:
+        logger.warning(
+            "[disconnect_guard] work cancelled on %s raised %s: %s",
+            reason,
+            type(exc).__name__,
+            exc,
         )
 
 
@@ -6435,10 +6501,7 @@ async def _wait_with_disconnect(
         if not done:
             # Timeout
             task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+            await _await_cancelled_task(task, "timeout")
             raise HTTPException(
                 status_code=504,
                 detail=(
@@ -6456,8 +6519,16 @@ async def _wait_with_disconnect(
             if task in done:
                 try:
                     result = task.result()
-                except (asyncio.CancelledError, Exception):
+                except asyncio.CancelledError:
                     pass
+                except Exception as exc:
+                    # #187: the client is gone, but the failure is still ours.
+                    logger.warning(
+                        "[disconnect_guard] request failed as the client "
+                        "disconnected: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
                 else:
                     if cleanup_result is not None:
                         cleanup = cleanup_result(result)
@@ -6465,10 +6536,7 @@ async def _wait_with_disconnect(
                             await cleanup
             else:
                 task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                await _await_cancelled_task(task, "client disconnect")
             return None  # Signal to caller that client disconnected
 
         # Task completed
@@ -6498,7 +6566,15 @@ def _remaining_request_timeout(total_timeout: float, deadline: float) -> float:
     return remaining
 
 
-_active_request_contexts: dict[int, RequestModelContext] = {}
+# Keyed by id(raw_request), and the value holds the request itself (#187):
+# while an entry exists its request cannot be collected, so no other live
+# request can reuse that id and pop someone else's lease.
+_active_request_contexts: dict[int, tuple[object, RequestModelContext]] = {}
+
+
+def _pop_request_context(raw_request) -> RequestModelContext | None:
+    entry = _active_request_contexts.pop(id(raw_request), None)
+    return entry[1] if entry is not None else None
 
 
 async def _acquire_default_engine_for_request(
@@ -6524,11 +6600,11 @@ async def _acquire_default_engine_for_request(
         async def _registry_acquire():
             ctx = await _acquire_request_model(model)
             if raw_request is not None:
-                _active_request_contexts[id(raw_request)] = ctx
+                _active_request_contexts[id(raw_request)] = (raw_request, ctx)
             return ctx.engine
 
         async def _registry_cleanup(_result):
-            ctx = _active_request_contexts.pop(id(raw_request), None)
+            ctx = _pop_request_context(raw_request)
             if ctx is not None:
                 await ctx.release()
 
@@ -6573,7 +6649,7 @@ async def _release_engine_for_request(
     flag used on the matching acquire so idle-unload accounting stays correct.
     """
     if raw_request is not None:
-        ctx = _active_request_contexts.pop(id(raw_request), None)
+        ctx = _pop_request_context(raw_request)
         if ctx is not None:
             await ctx.release()
             return
@@ -6585,7 +6661,7 @@ def _make_release_cleanup(raw_request: Request | None):
     if _model_manager is not None and raw_request is not None:
 
         async def _cleanup():
-            ctx = _active_request_contexts.pop(id(raw_request), None)
+            ctx = _pop_request_context(raw_request)
             if ctx is not None:
                 await ctx.release()
             else:
