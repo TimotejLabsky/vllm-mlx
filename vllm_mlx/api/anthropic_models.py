@@ -33,6 +33,8 @@ class AnthropicContentBlock(BaseModel):
     is_error: bool | None = None
     # image block
     source: dict | None = None
+    # document block (fork #189: names the <file> wrapper)
+    title: str | None = None
 
 
 class AnthropicMessage(BaseModel):

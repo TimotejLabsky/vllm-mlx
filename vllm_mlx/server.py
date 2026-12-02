@@ -148,6 +148,7 @@ from .api.tool_calling import (
 from .api.content_parts import (
     ContentPartRejected,
     normalize_chat_messages,
+    openai_file_part_to_text,
     unsupported_part,
 )
 from .api.utils import (
@@ -2932,7 +2933,7 @@ def _new_response_item_id(prefix: str) -> str:
 
 
 _RESPONSES_TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
-_RESPONSES_PART_TYPES = _RESPONSES_TEXT_PART_TYPES | {"input_image"}
+_RESPONSES_PART_TYPES = _RESPONSES_TEXT_PART_TYPES | {"input_image", "input_file"}
 
 
 def _response_content_to_chat_content(content) -> str | list[dict]:
@@ -2969,6 +2970,9 @@ def _response_content_to_chat_content(content) -> str | list[dict]:
                 )
             parts.append({"type": "image_url", "image_url": {"url": url}})
             has_media = True
+        elif part_type == "input_file":
+            # Fork #189: a text-like file becomes one deterministic text part.
+            parts.append({"type": "text", "text": openai_file_part_to_text(part)})
         else:
             raise unsupported_part(part_type, "/v1/responses", _RESPONSES_PART_TYPES)
     if not has_media:

@@ -5220,3 +5220,34 @@ def test_188_unknown_content_parts_are_rejected_on_every_surface():
     assert "_MESSAGE_BLOCK_TYPES" in inspect.getsource(
         anthropic_adapter._convert_message
     )
+
+
+def test_189_text_files_wrap_deterministically_and_non_text_is_refused():
+    """The ``<file>`` wire format decides every cached file prefix: same file
+    bytes must give the same part bytes on all three surfaces, and a PDF or
+    binary file must be a 400, never decoded into garbage text or dropped."""
+    import base64
+
+    import pytest
+
+    from vllm_mlx import server
+    from vllm_mlx.api.anthropic_adapter import _document_block_to_text
+    from vllm_mlx.api.content_parts import (
+        ContentPartRejected,
+        base64_file_to_text,
+        normalize_chat_content,
+    )
+
+    raw = base64.b64encode(b"x = 1\n").decode()
+    wrapped = '<file name="a.py">\nx = 1\n\n</file>'
+    assert base64_file_to_text("a.py", raw) == wrapped
+    part = {"type": "file", "file": {"filename": "a.py", "file_data": raw}}
+    assert normalize_chat_content([part]) == [{"type": "text", "text": wrapped}]
+    responses_part = {"type": "input_file", "filename": "a.py", "file_data": raw}
+    assert server._response_content_to_chat_content([responses_part]) == wrapped
+    source = {"type": "text", "data": "x = 1\n"}
+    assert _document_block_to_text(source, "a.py") == wrapped
+    pdf = base64.b64encode(b"%PDF-1.7").decode()
+    for bad in (pdf, "data:application/pdf;base64,AA=="):
+        with pytest.raises(ContentPartRejected, match="PDF support is pending"):
+            base64_file_to_text("r.pdf", bad)

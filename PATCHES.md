@@ -5113,3 +5113,34 @@ Measured on the Studio in a standalone `generate_step` loop (not the server): Qw
 **Upstream:** offerable; upstream skips the same parts on all three surfaces.
 
 **Verification:** `tests/test_content_part_reject_188.py` (26 tests): pass-through identity, rejection by name, `refusal`, the parse-time field loss, end-to-end 400 bodies on `/v1/chat/completions`, `/v1/messages` and `/v1/responses` (stream and non-stream, engine never called), Responses `input_image` mapping (typed and untyped items), `file_id` rejection, media reaching an MLLM engine as parts, the text-route 400, the Anthropic thinking / tool-result image / unknown-item / system cases. `test_fork_invariants.py::test_188_*` pins the normalize-before-MLLM-split order, the strict walkers and the handler. **Real-server check pending** (`scripts/fork/e2e_*` on a spare port: a text route and the 27B vision-unified route, one request per surface).
+
+## 189. `patch: text-file-parts` — text-like files become one deterministic `<file>` text part on all three APIs (first cut, no new dependencies)
+
+**Files:** `vllm_mlx/api/content_parts.py` (file conversion), `vllm_mlx/api/anthropic_adapter.py` (`_document_block_to_text`, `document` blocks in messages and in `tool_result.content`), `vllm_mlx/api/anthropic_models.py` (`AnthropicContentBlock.title`), `vllm_mlx/server.py` (Responses `input_file`), `tests/test_text_file_parts_189.py` (new), `tests/test_fork_invariants.py`.
+
+**Why:** issue #159, the one-route design: one route takes text, images and files, all cached RAM→SSD. Files are converted **deterministically** into parts the cache already understands, so no cache code changes: the same file gives the same bytes, the same tokens and the normal prefix / system-KV hits. Before #188 these parts were silently dropped; after #188 alone they are a 400.
+
+**What — accepted inputs:**
+- OpenAI chat `{"type": "file", "file": {"file_data", "filename"}}` and `{"type": "input_file", "file_data", "filename"}` (payload at top level); Responses `input_file` (same fields).
+- Anthropic `document` with `source.type: "text"` (`data` is the text) or `"base64"` with a text media type; `title` names the file. Also inside `tool_result.content`.
+- `file_data` may be bare base64 or a base64 `data:` URL; whitespace in it is ignored (line-wrapped base64).
+
+**Wire format** (`wrap_file_text`; changing it invalidates every cached file prefix, pinned by `test_189_*`):
+
+```
+<file name="NAME">
+TEXT
+</file>
+```
+
+`NAME` is the `filename` / `title` (default `file` / `document`) with `& " < >` escaped as entities and newlines as spaces. `TEXT` is the file decoded as **strict UTF-8**, a leading BOM removed, nothing else touched (line endings kept). The part sits where the client put it and is an ordinary text part from then on (the text path joins a message's text parts with `\n`; MLLM routes keep it as a part).
+
+**Refused (400, OpenAI or Anthropic body via #188's handler):** a PDF (declared `application/pdf` or bytes starting `%PDF-`), any declared non-text media type (`image/*`, `application/zip`, …), bytes that are not UTF-8 or contain NUL, invalid base64, `file_id` references (no Files API), `file_url`, and Anthropic `url` / `file` / `content` document sources. Each message says **PDF support is pending** (code `file_type_not_supported`; malformed parts `invalid_file_part`). Text media types: `text/*`, `+json` / `+xml` suffixes and a short list of `application/*` (json, jsonl, ndjson, xml, yaml, toml, javascript, typescript, x-sh, x-python, sql, csv, markdown); an absent or `application/octet-stream` type is decided from the bytes.
+
+**Size cap:** `VLLM_MLX_MAX_FILE_PART_BYTES` (decoded bytes per file, default 1 MiB = 1048576, `0` disables) → **413** `file_too_large` (Anthropic body type `request_too_large`). An oversized base64 payload is refused before it is decoded. The prompt-token ceiling (#50) still applies to the result.
+
+**Not in this cut:** PDF (text layer per page, image fallback through #181) waits on the dependency decision in #159 (pypdf vs pypdfium2).
+
+**Upstream:** offerable together with #188.
+
+**Verification:** `tests/test_text_file_parts_189.py` (29 tests): pinned wire format and name escaping, bare / data-URL / octet-stream / wrapped base64 all give the same bytes, BOM, PDF / binary / NUL / image / invalid-base64 refusals, the 413 cap and its env knob, chat `file` and `input_file`, `file_id` / `file_url` / empty refusals, the chat and `/v1/messages` routes reaching the engine with the wrapped text, the PDF 400 bodies on both, Anthropic base64 documents, non-inline sources and documents inside `tool_result`, Responses `input_file` and its `file_id` refusal. `test_fork_invariants.py::test_189_*` pins byte equality across the three surfaces and the PDF refusal. **Real-server check pending** (same run as #188; a repeated file request should show `cached_tokens` covering the file).

@@ -19,7 +19,13 @@ from .anthropic_models import (
     AnthropicToolDef,
     AnthropicUsage,
 )
-from .content_parts import unsupported_part
+from .content_parts import (
+    ContentPartRejected,
+    PDF_PENDING,
+    base64_file_to_text,
+    text_file_to_text,
+    unsupported_part,
+)
 from .models import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -31,9 +37,17 @@ from .prompt_canonicalize import canonicalize_system_prompt
 # Fork #188: block types each position accepts. Anything else is a 400 that
 # names the type -- the adapter used to skip it and answer 200 without it.
 _MESSAGE_BLOCK_TYPES = frozenset(
-    {"text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"}
+    {
+        "text",
+        "image",
+        "document",
+        "tool_use",
+        "tool_result",
+        "thinking",
+        "redacted_thinking",
+    }
 )
-_TOOL_RESULT_BLOCK_TYPES = frozenset({"text", "image"})
+_TOOL_RESULT_BLOCK_TYPES = frozenset({"text", "image", "document"})
 _SYSTEM_BLOCK_TYPES = frozenset({"text"})
 
 
@@ -278,6 +292,31 @@ def _image_block_to_part(source: dict | None) -> dict:
     return {"type": "image_url", "image_url": {"url": url}}
 
 
+def _document_block_to_text(source: dict | None, title: str | None) -> str:
+    """Fork #189: a text document block -> the deterministic ``<file>`` text."""
+    source = source or {}
+    name = title or "document"
+    src_type = source.get("type")
+    if src_type == "text":
+        data = source.get("data")
+        if not isinstance(data, str):
+            raise ContentPartRejected(
+                f"document {name!r} carries no text data", code="invalid_file_part"
+            )
+        return text_file_to_text(name, data)
+    if src_type == "base64":
+        return base64_file_to_text(
+            name, source.get("data") or "", source.get("media_type") or ""
+        )
+    raise ContentPartRejected(
+        f"document source type {src_type!r} is not supported; send the text "
+        f"inline (source type 'text', or 'base64' with a text media type). "
+        f"{PDF_PENDING}.",
+        part_type="document",
+        code="file_type_not_supported",
+    )
+
+
 def _convert_message(msg: AnthropicMessage) -> list[Message]:
     """
     Convert an Anthropic message to one or more OpenAI messages.
@@ -318,6 +357,11 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
                 continue  # Empty text blocks are skipped (upstream #646).
             text_parts.append(block.text)
             content_parts.append({"type": "text", "text": block.text})
+
+        elif block.type == "document":
+            text = _document_block_to_text(block.source, block.title)
+            text_parts.append(text)
+            content_parts.append({"type": "text", "text": text})
 
         elif block.type in ("thinking", "redacted_thinking"):
             # Earlier turns' reasoning in history: deliberately not replayed
@@ -362,6 +406,12 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
                         parts.append(item.get("text", ""))
                     elif isinstance(item, str):
                         parts.append(item)
+                    elif item_type == "document":
+                        parts.append(
+                            _document_block_to_text(
+                                item.get("source"), item.get("title")
+                            )
+                        )
                     elif item_type == "image":
                         # Fork #188: was dropped. A tool message is text-only
                         # in the chat templates, so the image travels in a user
