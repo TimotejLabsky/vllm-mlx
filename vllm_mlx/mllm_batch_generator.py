@@ -35,7 +35,7 @@ from .memory_cache import (
     is_text_only_prefix_cache_request,
 )
 from .memory_pressure import PressureManager
-from .mllm_media_key import media_prefix_key
+from .mllm_media_key import fetched_image_digest, media_prefix_key
 from .multimodal_processor import MultimodalProcessor
 from .mllm_specprefill import (
     SpecPrefillOutcome,
@@ -274,6 +274,10 @@ class MLLMBatchRequest:
     attention_mask: Optional[mx.array] = None
     image_grid_thw: Optional[mx.array] = None
     extra_kwargs: Dict[str, Any] = field(default_factory=dict)
+    # (#195) Content digest per ``images`` entry, of the bytes preprocessing
+    # fed the processor (an http(s) URL: the downloaded bytes). None = the
+    # key falls back to digesting ``images`` itself (URLs then stay uncached).
+    image_digests: Optional[List[Optional[bytes]]] = None
 
     # Text-only flag (no images/videos — eligible for prefix cache)
     is_text_only: bool = False
@@ -1209,6 +1213,12 @@ class MLLMBatchGenerator:
 
             for img in request.images:
                 all_images.append(process_image_input(img))
+            if getattr(self, "_media_prefix_enabled", False):
+                # (#195) digest what was fetched, so URL images get a key
+                request.image_digests = [
+                    fetched_image_digest(img, path)
+                    for img, path in zip(request.images, all_images)
+                ]
 
         if request.videos:
             from .models.mllm import (
@@ -3298,6 +3308,7 @@ class MLLMBatchGenerator:
             req.input_ids.reshape(-1).tolist(),
             getattr(self, "_media_placeholder_ids", ()),
             req.images,
+            digests=getattr(req, "image_digests", None),
         )
 
     def _maybe_store_prefix_cache(

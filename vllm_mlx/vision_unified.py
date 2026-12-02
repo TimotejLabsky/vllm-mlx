@@ -41,6 +41,8 @@ from typing import Any, Iterator, Optional, Sequence
 import mlx.core as mx
 import numpy as np
 
+from .mllm_media_key import fingerprint, placeholder_runs
+
 # ``mlx.nn`` is imported lazily (``_mrope_class``): this module is imported
 # by the scheduler, the batched system-KV and the text drafter on EVERY
 # route, so with the flag off it must add no import the text path lacks
@@ -292,8 +294,9 @@ class MediaInputs:
 
     ``cache_key`` (stage 3) is the prompt with every image's placeholder run
     replaced by a content fingerprint (see :func:`media_cache_key`); None
-    when an image has no trustworthy digest (a remote URL), and then the
-    request runs uncached. ``keyed`` is set once the scheduler adopted the
+    when an image has no trustworthy digest (an unreadable input; #195: a
+    remote URL keys on its fetched bytes), and then the request runs
+    uncached. ``keyed`` is set once the scheduler adopted the
     key as the request's ``prompt_token_ids``."""
 
     input_ids: list
@@ -326,13 +329,6 @@ def media_uncached(request: Any) -> bool:
     return media is not None and not media.keyed
 
 
-def _fingerprint(seed: bytes, length: int) -> list:
-    words = struct.unpack(">8I", hashlib.sha256(seed).digest())
-    return [
-        -(1 + ((words[j % 8] ^ (j * 0x9E3779B1)) & 0x7FFFFFFE)) for j in range(length)
-    ]
-
-
 def media_cache_key(
     ids: Sequence[int],
     image_token_id: int,
@@ -354,22 +350,14 @@ def media_cache_key(
     if not digests or any(d is None for d in digests):
         return None
     grid_rows = [list(map(int, g)) for g in np.asarray(grids).reshape(-1, 3)]
-    runs, start = [], None
-    for i, tok in enumerate(ids):
-        if tok == image_token_id:
-            if start is None:
-                start = i
-        elif start is not None:
-            runs.append((start, i))
-            start = None
-    if start is not None:
-        runs.append((start, len(ids)))
+    runs = placeholder_runs(ids, frozenset((image_token_id,)))
     if len(runs) != len(digests) or len(grid_rows) != len(digests):
         return None
     key = list(ids)
     for (a, b), digest, grid in zip(runs, digests, grid_rows):
+        # (#181) the grid is mixed into the seed; (#195) shared fingerprint
         seed = bytes(digest) + struct.pack(">3q", *grid)
-        key[a:b] = _fingerprint(seed, b - a)
+        key[a:b] = fingerprint(hashlib.sha256(seed).digest(), b - a)
     return key
 
 

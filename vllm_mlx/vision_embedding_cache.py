@@ -18,10 +18,11 @@ import hashlib
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import mlx.core as mx
+
+from .mllm_media_key import short_image_hash
 
 logger = logging.getLogger(__name__)
 
@@ -97,25 +98,9 @@ class EncodingCacheEntry:
 
 
 def compute_image_hash(image_path: str) -> str:
-    """
-    Compute hash of image content.
-
-    For files: hash the actual content
-    For URLs/base64: hash the string
-    """
-    try:
-        path = Path(image_path)
-        if path.exists() and path.is_file():
-            # Hash full file content (not truncated — truncation can
-            # cause collisions for images with identical headers)
-            with open(path, "rb") as f:
-                content = f.read()
-            return hashlib.sha256(content).hexdigest()[:16]
-        else:
-            # Hash the string (URL or base64)
-            return hashlib.sha256(image_path.encode()).hexdigest()[:16]
-    except Exception:
-        return hashlib.sha256(str(image_path).encode()).hexdigest()[:16]
+    """16-hex hash of an image's content: file bytes, else the string
+    (URLs, base64). (#195) The shared digest of ``mllm_media_key``."""
+    return short_image_hash(image_path)
 
 
 def compute_images_hash(images: List[str]) -> str:

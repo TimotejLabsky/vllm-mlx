@@ -464,7 +464,7 @@ class VisionUnifiedEngine(BatchedEngine):
         prompt. Host-side only (numpy out); runs off the event loop."""
         from mlx_vlm.utils import prepare_inputs
 
-        from .mllm_media_key import image_digest
+        from .mllm_media_key import fetched_image_digest
         from .models.mllm import process_image_input
 
         tic = time.perf_counter()
@@ -495,7 +495,8 @@ class VisionUnifiedEngine(BatchedEngine):
         if grid is None or pixel_values is None:
             raise MediaNotSupported("the processor returned no image grid")
         n_tokens = sum(1 for t in ids if t == image_token)
-        digests = tuple(image_digest(img) for img in images)
+        # (#195) URL images key on the bytes fetched into ``paths``
+        digests = tuple(fetched_image_digest(i, p) for i, p in zip(images, paths))
         grid_np = _np(grid)
         downscaled = self._count_downscaled(paths, grid_np)
         return MediaInputs(

@@ -5189,3 +5189,43 @@ def test_185_dflash_drafter_runs_the_block_driver_and_guards_finishing_rows():
     step = inspect.getsource(mllm_dspark.install_dspark_mllm)
     assert "any(t in batch_gen.stop_tokens for t in pending)" in step
     assert 'reason = "finishing_row"' in step
+
+
+def test_195_media_keys_share_one_digest_and_url_images_key_on_fetched_bytes():
+    """#195: #142 and #181 build keys from ``mllm_media_key``'s one digest /
+    fingerprint / run scan, and persisted RAM/SSD entries are keyed on them -
+    the values are pinned (computed before the dedupe). Both engines digest
+    an http(s) image from the bytes they fetched; a rebase taking upstream's
+    preprocessing back drops ``fetched_image_digest`` and URL images go
+    uncached again."""
+    import inspect
+
+    import numpy as np
+
+    from vllm_mlx import mllm_batch_generator, vision_unified, vision_unified_engine
+    from vllm_mlx.mllm_media_key import image_digest, media_prefix_key
+    from vllm_mlx.vision_embedding_cache import compute_image_hash
+
+    a, b = "data:image/png;base64,AAAA", "data:image/png;base64,BBBB"
+    ids = [1, 2, 9, 9, 9, 3, 9, 9, 4]
+    assert media_prefix_key(ids, [9], [a, b])[2:5] == [
+        -1038539407,
+        -51280665,
+        -1450877327,
+    ]
+    grids = np.array([[1, 2, 4], [1, 4, 2]])
+    key = vision_unified.media_cache_key(
+        ids, 9, [image_digest(a), image_digest(b)], grids
+    )
+    assert key[2:5] == [-969220513, -170380705, -718349067]
+    assert compute_image_hash(a) == "bde6da8e9d3902a8"
+    assert not hasattr(vision_unified, "_fingerprint")
+    pre = inspect.getsource(mllm_batch_generator.MLLMBatchGenerator._preprocess_request)
+    assert "fetched_image_digest(img, path)" in pre
+    assert 'digests=getattr(req, "image_digests", None)' in inspect.getsource(
+        mllm_batch_generator.MLLMBatchGenerator._prefix_cache_key
+    )
+    media = inspect.getsource(
+        vision_unified_engine.VisionUnifiedEngine._preprocess_media
+    )
+    assert "fetched_image_digest(i, p)" in media

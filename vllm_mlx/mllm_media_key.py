@@ -22,8 +22,15 @@ order-sensitive digest of all images on every placeholder: still content-keyed,
 it just gives up reuse when a later turn adds an image.
 
 Images are hashed over their full bytes (files) or the full string (data URLs,
-base64). ``http(s)`` URLs return ``None``: the same URL can serve new content,
-so it is not a content key.
+base64). An ``http(s)`` URL string is not a content key (the same URL can
+serve new content), so :func:`image_digest` returns ``None`` for it; (#195)
+the engines download it for processing anyway, and
+:func:`fetched_image_digest` digests the bytes they fetched, so URL images
+key like local files.
+
+(#195) This module is the one home of the digest, the fingerprint and the
+placeholder-run scan: ``vision_unified.media_cache_key`` (#181) and the
+in-memory pixel / MLLM caches' 16-hex image hash build on it.
 """
 
 from __future__ import annotations
@@ -36,6 +43,10 @@ from typing import Iterable, List, Optional, Sequence
 _URL_PREFIXES = ("http://", "https://")
 
 
+def is_remote_url(image: object) -> bool:
+    return isinstance(image, str) and image.startswith(_URL_PREFIXES)
+
+
 def image_digest(image: object) -> Optional[bytes]:
     """Full SHA-256 of an image's content, or ``None`` when it has none we
     can trust (remote URLs, unreadable inputs)."""
@@ -45,6 +56,12 @@ def image_digest(image: object) -> Optional[bytes]:
         return None
     if image.startswith(_URL_PREFIXES):
         return None
+    return _content_digest(image)
+
+
+def _content_digest(image: str) -> Optional[bytes]:
+    """SHA-256 of a local file's bytes, else of the string itself; ``None``
+    when a file exists but cannot be read."""
     try:
         # (#154) A short inline base64 image is no path: past the filename
         # limit is_file() raises ENAMETOOLONG, which is not a read failure.
@@ -63,7 +80,38 @@ def image_digest(image: object) -> Optional[bytes]:
         return None
 
 
-def _fingerprint(digest: bytes, length: int) -> List[int]:
+def fetched_image_digest(image: object, local_path: Optional[str]) -> Optional[bytes]:
+    """(#195) The digest of ``image`` as the engine processed it.
+
+    ``local_path`` is what ``process_image_input`` returned for it. A remote
+    URL keys on the bytes downloaded to ``local_path`` (the bytes the
+    processor reads), never on the URL string; ``None`` when there is no
+    such file. Any other input keeps :func:`image_digest` unchanged, so
+    persisted keys of data-URL images do not move."""
+    if is_remote_url(image):
+        if not local_path or not isinstance(local_path, str):
+            return None
+        try:
+            if not Path(local_path).is_file():
+                return None
+        except (OSError, ValueError):
+            return None
+        return _content_digest(local_path)
+    return image_digest(image)
+
+
+def short_image_hash(image: object) -> str:
+    """(#195) The 16-hex per-image hash of the in-memory pixel cache
+    (``vision_embedding_cache``) and ``mllm_cache``: the same digest, read
+    as a file when it is one, else the string (URLs included)."""
+    text = image if isinstance(image, str) else str(image)
+    digest = _content_digest(text)
+    if digest is None:  # unreadable file: hash its name, as before
+        digest = hashlib.sha256(text.encode()).digest()
+    return digest.hex()[:16]
+
+
+def fingerprint(digest: bytes, length: int) -> List[int]:
     """``length`` negative int32 values spread over the whole digest, so two
     runs differing anywhere in the digest differ at their first token."""
     words = struct.unpack(">8I", digest)
@@ -72,7 +120,8 @@ def _fingerprint(digest: bytes, length: int) -> List[int]:
     ]
 
 
-def _runs(ids: Sequence[int], placeholders: frozenset) -> List[tuple]:
+def placeholder_runs(ids: Sequence[int], placeholders: frozenset) -> List[tuple]:
+    """``(start, end)`` of every contiguous run of placeholder tokens."""
     out, start = [], None
     for i, tok in enumerate(ids):
         if tok in placeholders:
@@ -87,28 +136,36 @@ def _runs(ids: Sequence[int], placeholders: frozenset) -> List[tuple]:
 
 
 def media_prefix_key(
-    ids: Sequence[int], placeholder_ids: Iterable[int], images: Sequence[object]
+    ids: Sequence[int],
+    placeholder_ids: Iterable[int],
+    images: Sequence[object],
+    digests: Optional[Sequence[Optional[bytes]]] = None,
 ) -> Optional[List[int]]:
     """The prefix-cache key for a prompt carrying ``images``; ``None`` when it
     must not be cached (no placeholders, an image without a content digest,
-    or nothing to fingerprint)."""
+    or nothing to fingerprint). ``digests`` (#195), one per image, replaces
+    the per-image :func:`image_digest` (the engine's fetched-bytes digests)."""
     placeholders = frozenset(int(p) for p in placeholder_ids if p is not None)
     if not images or not placeholders:
         return None
-    maybe = [image_digest(img) for img in images]
+    if digests is not None and len(digests) != len(images):
+        return None
+    maybe = (
+        list(digests) if digests is not None else [image_digest(img) for img in images]
+    )
     digests: List[bytes] = [d for d in maybe if d is not None]
     if len(digests) != len(maybe):
         return None
-    runs = _runs(ids, placeholders)
+    runs = placeholder_runs(ids, placeholders)
     if not runs:
         return None
     key = list(ids)
     if len(runs) == len(digests):
         for (start, end), digest in zip(runs, digests):
-            key[start:end] = _fingerprint(digest, end - start)
+            key[start:end] = fingerprint(digest, end - start)
     else:
         combined = hashlib.sha256(b"".join(digests)).digest()
-        fp = _fingerprint(combined, sum(end - start for start, end in runs))
+        fp = fingerprint(combined, sum(end - start for start, end in runs))
         k = 0
         for start, end in runs:
             key[start:end] = fp[k : k + end - start]

@@ -24,8 +24,9 @@ import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
+
+from .mllm_media_key import short_image_hash
 
 logger = logging.getLogger(__name__)
 
@@ -132,31 +133,9 @@ class MLLMPrefixCacheEntry:
 
 
 def compute_image_hash(image_path: str) -> str:
-    """
-    Compute hash of image content for cache key.
-
-    Following LMCache approach: hash the actual image bytes, not the path.
-    This ensures cache hits even when the same image is loaded from
-    different paths or as base64.
-
-    Args:
-        image_path: Path to image file
-
-    Returns:
-        SHA256 hash of image content (first 16 chars)
-    """
-    try:
-        path = Path(image_path)
-        if path.exists():
-            # Hash file content - this is the LMCache approach
-            content = path.read_bytes()
-            return hashlib.sha256(content).hexdigest()[:16]
-        else:
-            # Hash the string itself (for URLs or base64)
-            return hashlib.sha256(image_path.encode()).hexdigest()[:16]
-    except Exception as e:
-        logger.warning(f"Failed to hash image: {e}")
-        return hashlib.sha256(str(image_path).encode()).hexdigest()[:16]
+    """16-hex hash of an image's content: file bytes, else the string
+    (URLs, base64). (#195) The shared digest of ``mllm_media_key``."""
+    return short_image_hash(image_path)
 
 
 def compute_images_hash(images: list[str]) -> str:
