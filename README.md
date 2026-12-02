@@ -135,6 +135,10 @@ the prefix aggressively, never OOM the GPU, fail loudly instead of hanging.**
   turn is admitted before background jobs that queued meanwhile (#165).
 - Image follow-ups are served from the cache, keyed on the image's hash
   (#142: GLM-4.6V 1.85 → 0.19 s TTFT).
+- **One route serves text and images** (#181 `--vision-unified`, live on
+  Qwen3.8-27B-8bit since 2026-11-27): image requests join the same batched
+  scheduler and the same RAM → SSD prefix cache as text, and text requests
+  run exactly as on `--text-only`.
 
 **Memory safety on a 64 GB box**
 - Peak-memory relief that sheds cache before the GPU ceiling, admission that

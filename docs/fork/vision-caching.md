@@ -162,7 +162,8 @@ Mixed `--text-only` routes are *not* flipped: serving vision there today would
 trade away the text stack (system-KV etc.). That's phase 2 `--vision-split`
 (plan P15–P19), de-risked by this sweep.
 
-**Phase 2 as one engine: #181 `--vision-unified` (default OFF, on no route).**
+**Phase 2 as one engine: #181 `--vision-unified` (default OFF; live on the
+`Qwen3.8-27B-8bit` route since 2026-11-27, infra PR #1259).**
 The two-scheduler `--vision-split` design (draft PR #141) was rejected; images
 now go through the TEXT scheduler itself (Qwen3.5 family only). One mlx-vlm
 load; the batched scheduler runs the zero-copy text model; a media request is

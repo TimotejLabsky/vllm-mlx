@@ -4859,7 +4859,7 @@ Measured on the Studio in a standalone `generate_step` loop (not the server): Qw
 
 ## 181. `patch: vision-unified` — images through the TEXT scheduler (`--vision-unified`, default OFF)
 
-**Status: stages 1-3 built, laptop-verified and Studio-checked on the 27B-8bit (PASS); not enabled on any route.** Not the two-scheduler design of draft PR #141 (`feat/vision-split`, rejected by the owner): one engine, one scheduler, one batch.
+**Status: stages 1-3 built, laptop-verified and Studio-checked on the 27B-8bit (PASS); LIVE on the `Qwen3.8-27B-8bit` route since 2026-11-27 (infra `f4f89b01`, PR #1259: `--text-only` → `--vision-unified`; rollback = put `--text-only` back). No other route runs it.** Not the two-scheduler design of draft PR #141 (`feat/vision-split`, rejected by the owner): one engine, one scheduler, one batch.
 
 **Stage 1 — numerical proof (passed, laptop, `mlx-community/Qwen3.5-0.8B-4bit`).**
 - **Files:** `vllm_mlx/vision_unified.py` (new), `scripts/fork/vision_unified_parity.py` (new), `tests/test_vision_unified_181.py` (new), `tests/test_fork_invariants.py` (`test_181_*`).
@@ -5007,7 +5007,7 @@ Measured on the Studio in a standalone `generate_step` loop (not the server): Qw
 - Studio, prod stack, mlx 0.32.5 / mlx-vlm 0.8.1: `vision_unified_parity.py` 26/26 on the 0.8B and the 9B; 25/26 + 1 near-tie on the 4B.
 - Longest inter-token gap while a 9.9K-token request is prefilled: 1114 ms for both the text and the image request.
 
-**Status:** the Studio check passed; merge is the owner's call. Enabling it on the 27B-8bit route is a deploy decision: accept the cap's encode stall and the +5 GB peak, or pick another cap.
+**Status:** the Studio check passed; merged. Enabled on the 27B-8bit route 2026-11-27 (infra PR #1259) with the default cap of 4096 tokens.
 
 ## 182. `patch: inkling-parsers` — reasoning and tool-call parsers for Inkling 2's message blocks
 
