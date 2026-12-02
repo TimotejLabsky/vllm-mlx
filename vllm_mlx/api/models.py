@@ -14,7 +14,14 @@ import time
 import uuid
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, model_serializer, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_serializer,
+    model_validator,
+)
 
 # =============================================================================
 # Content Types (for multimodal messages)
@@ -51,6 +58,11 @@ class ContentPart(BaseModel):
     - video_url: Video from URL or base64
     - audio_url: Audio from URL or base64
     """
+
+    # Fork #188: keep every field of a part. Without this a ``file`` /
+    # ``input_audio`` payload vanished at parse time and the part reached the
+    # converters as a bare type with nothing in it.
+    model_config = ConfigDict(extra="allow")
 
     type: str  # "text", "image_url", "video", "video_url", "audio_url"
     text: str | None = None

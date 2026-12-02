@@ -19,6 +19,7 @@ from .anthropic_models import (
     AnthropicToolDef,
     AnthropicUsage,
 )
+from .content_parts import unsupported_part
 from .models import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -26,6 +27,14 @@ from .models import (
     ToolDefinition,
 )
 from .prompt_canonicalize import canonicalize_system_prompt
+
+# Fork #188: block types each position accepts. Anything else is a 400 that
+# names the type -- the adapter used to skip it and answer 200 without it.
+_MESSAGE_BLOCK_TYPES = frozenset(
+    {"text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"}
+)
+_TOOL_RESULT_BLOCK_TYPES = frozenset({"text", "image"})
+_SYSTEM_BLOCK_TYPES = frozenset({"text"})
 
 
 def _merge_system_messages(messages: list[Message]) -> list[Message]:
@@ -96,6 +105,12 @@ def anthropic_to_openai(request: AnthropicRequest) -> ChatCompletionRequest:
                     parts.append(block.get("text", ""))
                 elif isinstance(block, str):
                     parts.append(block)
+                else:
+                    raise unsupported_part(
+                        block.get("type") if isinstance(block, dict) else None,
+                        "/v1/messages system",
+                        _SYSTEM_BLOCK_TYPES,
+                    )
             system_text = "\n".join(parts)
         else:
             system_text = str(request.system)
@@ -237,6 +252,32 @@ def openai_to_anthropic(
     )
 
 
+def _image_block_to_part(source: dict | None) -> dict:
+    """Anthropic image ``source`` -> OpenAI ``image_url`` part (upstream #776)."""
+    source = source or {}
+    src_type = source.get("type")
+    if src_type == "base64":
+        media_type = source.get("media_type") or "image/png"
+        data = source.get("data") or ""
+        if not data:
+            # A data URI with an empty payload is worse than an error: the
+            # request would look well-formed and the model would answer
+            # about nothing.
+            raise ValueError("image block carries no data")
+        url = f"data:{media_type};base64,{data}"
+    elif src_type == "url":
+        url = source.get("url") or ""
+    else:
+        # Refuse rather than drop: an unknown source type that silently
+        # vanishes is the exact failure this branch exists to end.
+        raise ValueError(
+            f"unsupported image source type {src_type!r}; expected 'base64' or 'url'"
+        )
+    if not url:
+        raise ValueError("image block carries no data")
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
 def _convert_message(msg: AnthropicMessage) -> list[Message]:
     """
     Convert an Anthropic message to one or more OpenAI messages.
@@ -259,6 +300,9 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
     text_parts = []
     tool_calls_for_assistant = []
     tool_results = []
+    # Fork #188: images found inside tool_result.content, carried to the model
+    # as a user message right after the tool messages (see below).
+    tool_result_images: list[dict] = []
     # Ordered multimodal parts, built in parallel with text_parts. Only used when
     # the message actually carries media, so the text-only path is byte-identical
     # to before -- important because that path is the hot one.
@@ -266,10 +310,19 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
     has_media = False
 
     for block in msg.content:
-        if block.type == "text" and block.text:
-            # Empty text blocks are skipped (upstream #646).
+        if block.type not in _MESSAGE_BLOCK_TYPES:
+            raise unsupported_part(block.type, "/v1/messages", _MESSAGE_BLOCK_TYPES)
+
+        if block.type == "text":
+            if not block.text:
+                continue  # Empty text blocks are skipped (upstream #646).
             text_parts.append(block.text)
             content_parts.append({"type": "text", "text": block.text})
+
+        elif block.type in ("thinking", "redacted_thinking"):
+            # Earlier turns' reasoning in history: deliberately not replayed
+            # (chat templates drop prior reasoning too). Not a silent loss.
+            continue
 
         elif block.type == "image":
             # Anthropic image block -> OpenAI image_url part.
@@ -279,29 +332,7 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
             # returned HTTP 200 with a confident text-only answer -- the model
             # never saw the picture. vLLM's own Anthropic surface converts
             # image blocks, so this was also a parity gap.
-            source = block.source or {}
-            src_type = source.get("type")
-            if src_type == "base64":
-                media_type = source.get("media_type") or "image/png"
-                data = source.get("data") or ""
-                if not data:
-                    # A data URI with an empty payload is worse than an error: the
-                    # request would look well-formed and the model would answer
-                    # about nothing.
-                    raise ValueError("image block carries no data")
-                url = f"data:{media_type};base64,{data}"
-            elif src_type == "url":
-                url = source.get("url") or ""
-            else:
-                # Refuse rather than drop: an unknown source type that silently
-                # vanishes is the exact failure this branch exists to end.
-                raise ValueError(
-                    f"unsupported image source type {src_type!r}; "
-                    "expected 'base64' or 'url'"
-                )
-            if not url:
-                raise ValueError("image block carries no data")
-            content_parts.append({"type": "image_url", "image_url": {"url": url}})
+            content_parts.append(_image_block_to_part(block.source))
             has_media = True
 
         elif block.type == "tool_use":
@@ -319,19 +350,33 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
             )
 
         elif block.type == "tool_result":
-            # Follow-up (out of scope for the image-block fix): images nested
-            # inside tool_result.content still go through this text-only
-            # extraction and are not converted to image_url parts.
             # Tool result → OpenAI tool message
             result_content = block.content
             if isinstance(result_content, list):
                 # Extract text from content blocks
                 parts = []
+                images_here: list[dict] = []
                 for item in result_content:
-                    if isinstance(item, dict) and item.get("type") == "text":
+                    item_type = item.get("type") if isinstance(item, dict) else None
+                    if item_type == "text":
                         parts.append(item.get("text", ""))
                     elif isinstance(item, str):
                         parts.append(item)
+                    elif item_type == "image":
+                        # Fork #188: was dropped. A tool message is text-only
+                        # in the chat templates, so the image travels in a user
+                        # message right after the tool messages instead.
+                        images_here.append(_image_block_to_part(item.get("source")))
+                    else:
+                        raise unsupported_part(
+                            item_type,
+                            "/v1/messages tool_result content",
+                            _TOOL_RESULT_BLOCK_TYPES,
+                        )
+                if images_here:
+                    label = f"[Image from tool result {block.tool_use_id or ''}]"
+                    tool_result_images.append({"type": "text", "text": label})
+                    tool_result_images.extend(images_here)
                 result_content = "\n".join(parts)
             elif result_content is None:
                 result_content = ""
@@ -376,6 +421,8 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
 
         # Tool results become separate tool messages
         messages.extend(tool_results)
+        if tool_result_images:
+            messages.append(Message(role="user", content=tool_result_images))
 
         # If no text, no media and no tool results, add empty user message.
         # has_media matters: an image-only message has no text_parts, and without

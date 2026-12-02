@@ -58,7 +58,7 @@ from contextlib import suppress
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from starlette.routing import Match
@@ -145,6 +145,11 @@ from .api.tool_calling import (
     convert_tools_for_template,
     parse_tool_calls,
 )
+from .api.content_parts import (
+    ContentPartRejected,
+    normalize_chat_messages,
+    unsupported_part,
+)
 from .api.utils import (
     SPECIAL_TOKENS_PATTERN,
     clean_output_text,
@@ -195,6 +200,7 @@ from .utils.reasoning_effort import EFFORT_FALLBACK_KEY
 from .vision_unified_engine import (
     engine_serves_media,
     is_vision_unified,
+    messages_have_media,
     request_is_mllm,
 )
 
@@ -343,9 +349,15 @@ class PreparedChatInvocation:
 def _prepare_chat_messages(
     engine: BaseEngine,
     request_messages: list[Message | dict],
+    *,
+    validate_remote_media: bool = True,
 ) -> tuple[list[dict], list, list, list, bool]:
     """Normalize messages and collect media once for both stream/non-stream paths."""
-    _validate_remote_media_urls(request_messages)
+    # Fork #188: an unsupported content part is a 400 here, before either the
+    # MLLM branch or extract_multimodal_content could skip it.
+    request_messages = normalize_chat_messages(request_messages)
+    if validate_remote_media:
+        _validate_remote_media_urls(request_messages)
     validate_media_shape(request_messages)
     # Fork #158: before any conversion drops or rewrites tool_call_id.
     request_messages = order_tool_results(request_messages)
@@ -2269,6 +2281,21 @@ app = FastAPI(
 security = HTTPBearer(auto_error=False)
 
 
+@app.exception_handler(ContentPartRejected)
+async def _content_part_rejected_handler(request: Request, exc: ContentPartRejected):
+    """Fork #188: render a refused content part in the caller's API shape."""
+    logger.warning(
+        "Rejected content part on %s: %s",
+        request.url.path,
+        _sanitize_log_text(exc, limit=300),
+    )
+    if request.url.path.startswith("/v1/messages"):
+        body = exc.anthropic_body()
+    else:
+        body = exc.openai_body()
+    return JSONResponse(status_code=exc.status_code, content=body)
+
+
 def _metrics_result_from_status(status_code: int) -> str:
     """Map HTTP-ish status codes to low-cardinality inference results."""
     if status_code == 499:
@@ -2904,24 +2931,60 @@ def _new_response_item_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
 
-def _response_content_to_text(content) -> str:
-    """Normalize Responses API content items into plain text."""
+_RESPONSES_TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
+_RESPONSES_PART_TYPES = _RESPONSES_TEXT_PART_TYPES | {"input_image"}
+
+
+def _response_content_to_chat_content(content) -> str | list[dict]:
+    """Responses message content → chat-completions message content (#188).
+
+    Text-only content stays the plain string it always was (byte-identical
+    prompt, same cache hits). ``input_image`` becomes the chat ``image_url``
+    part, so the message is a part list and takes the chat media path. Any
+    other part type is a 400 naming it; it used to be skipped.
+    """
     if content is None:
         return ""
     if isinstance(content, str):
         return content
 
-    text_parts = []
+    parts: list[dict] = []
+    has_media = False
     for part in content:
-        if isinstance(part, dict):
-            part_type = part.get("type")
+        if hasattr(part, "model_dump"):
+            part = part.model_dump(exclude_none=True)
+        part_type = part.get("type") if isinstance(part, dict) else None
+        if part_type in _RESPONSES_TEXT_PART_TYPES:
             text = part.get("text", "")
+            if text:
+                parts.append({"type": "text", "text": text})
+        elif part_type == "input_image":
+            image = part.get("image_url")
+            url = image.get("url", "") if isinstance(image, dict) else image
+            if not url:
+                raise ContentPartRejected(
+                    "input_image needs an image_url (a URL or a base64 data: "
+                    "URL); file_id references are not supported (no Files API)",
+                    part_type="input_image",
+                )
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+            has_media = True
         else:
-            part_type = getattr(part, "type", None)
-            text = getattr(part, "text", "")
-        if part_type in {"text", "input_text", "output_text"}:
-            text_parts.append(text)
-    return "\n".join(part for part in text_parts if part)
+            raise unsupported_part(part_type, "/v1/responses", _RESPONSES_PART_TYPES)
+    if not has_media:
+        return "\n".join(part["text"] for part in parts)
+    return parts
+
+
+def _response_content_to_text(content) -> str:
+    """Normalize Responses API content items into plain text (text parts only)."""
+    converted = _response_content_to_chat_content(content)
+    if isinstance(converted, list):
+        raise ContentPartRejected(
+            "input_image is not supported in this position",
+            part_type="input_image",
+        )
+    return converted
 
 
 def _responses_tools_to_chat_tools(
@@ -2990,14 +3053,19 @@ def _responses_input_to_chat_messages(request: ResponsesRequest) -> list[dict]:
     for item in request.input:
         if isinstance(item, dict):
             item_type = item.get("type", "")
-            if item_type == "message":
+            # An EasyInputMessage has no ``type``. One whose content the typed
+            # model rejects (e.g. it holds an input_image) lands here as a
+            # plain dict and used to be skipped whole (#188).
+            if item_type == "message" or (not item_type and "role" in item):
                 role = item.get("role", "user")
                 if role == "developer":
                     role = "system"
                 messages.append(
                     {
                         "role": role,
-                        "content": _response_content_to_text(item.get("content")),
+                        "content": _response_content_to_chat_content(
+                            item.get("content")
+                        ),
                     }
                 )
             elif item_type == "function_call":
@@ -3315,11 +3383,28 @@ def _prepare_responses_request(
     if validate_remote_media:
         _validate_remote_media_urls(chat_request.messages)
 
-    messages, images, videos, audios = extract_multimodal_content(
-        order_tool_results(chat_request.messages),  # fork #158
-        preserve_native_format=engine.preserve_native_tool_format,
-    )
-    messages = canonicalize_system_messages(messages)
+    if messages_have_media(chat_request.messages):
+        # Fork #188: an input_image is an image_url part now. Media takes the
+        # chat path's preparation (MLLM / vision-unified keep the parts in the
+        # messages) and its #65 guard, as on /v1/chat/completions.
+        messages, images, videos, audios, has_media = _prepare_chat_messages(
+            engine,
+            chat_request.messages,
+            validate_remote_media=False,  # validated above when requested
+        )
+        if has_media and not engine_serves_media(engine):
+            _raise_prompt_too_long(
+                MediaNotSupported(
+                    "this route serves a text-only engine; image/video/audio "
+                    "content is not supported here"
+                )
+            )
+    else:
+        messages, images, videos, audios = extract_multimodal_content(
+            order_tool_results(chat_request.messages),  # fork #158
+            preserve_native_format=engine.preserve_native_tool_format,
+        )
+        messages = canonicalize_system_messages(messages)
 
     chat_kwargs = {
         "max_tokens": chat_request.max_tokens or _default_max_tokens,

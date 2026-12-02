@@ -461,7 +461,7 @@ class TestAnthropicToOpenai:
                 content=[
                     AnthropicContentBlock(type="text", text="Be concise."),
                     AnthropicContentBlock(type="text", text=""),
-                    AnthropicContentBlock(type="cache_control"),
+                    # Fork #188: an unknown block type is a 400 now (was skipped).
                     AnthropicContentBlock(type="text", text="Use Celsius."),
                 ],
             ),

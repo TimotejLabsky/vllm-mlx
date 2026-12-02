@@ -5189,3 +5189,34 @@ def test_185_dflash_drafter_runs_the_block_driver_and_guards_finishing_rows():
     step = inspect.getsource(mllm_dspark.install_dspark_mllm)
     assert "any(t in batch_gen.stop_tokens for t in pending)" in step
     assert 'reason = "finishing_row"' in step
+
+
+def test_188_unknown_content_parts_are_rejected_on_every_surface():
+    """No API surface may skip a content part it cannot carry: chat parts are
+    normalized before either the MLLM branch or extract_multimodal_content
+    sees them, Responses and Anthropic conversions raise on unknown types, and
+    the app renders the rejection (OpenAI or Anthropic shape) instead of a
+    500. A rebase that restores a skipping walker undoes this silently."""
+    import inspect
+
+    import pytest
+
+    from vllm_mlx import server
+    from vllm_mlx.api import anthropic_adapter, utils
+    from vllm_mlx.api.content_parts import ContentPartRejected
+
+    prep = inspect.getsource(server._prepare_chat_messages)
+    assert prep.index("normalize_chat_messages(") < prep.index("if is_mllm:")
+    assert "normalize_chat_content(" in inspect.getsource(
+        utils.extract_multimodal_content
+    )
+    assert ContentPartRejected in server.app.exception_handlers
+    with pytest.raises(ContentPartRejected):
+        server._response_content_to_chat_content([{"type": "input_audio"}])
+    with pytest.raises(ContentPartRejected):
+        utils.extract_multimodal_content(
+            [{"role": "user", "content": [{"type": "input_audio"}]}]
+        )
+    assert "_MESSAGE_BLOCK_TYPES" in inspect.getsource(
+        anthropic_adapter._convert_message
+    )

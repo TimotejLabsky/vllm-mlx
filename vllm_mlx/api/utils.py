@@ -10,6 +10,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .content_parts import (
+    CHAT_PART_TYPES,
+    normalize_chat_content,
+    unsupported_part,
+)
 from .models import Message
 
 logger = logging.getLogger(__name__)
@@ -934,6 +939,8 @@ def extract_multimodal_content(
         elif isinstance(content, list):
             # Multimodal message - extract text and media
             text_parts = []
+            # Fork #188: an unsupported part type is a 400, never a skip.
+            content = normalize_chat_content(content)
             for item in content:
                 # Handle both Pydantic models and dicts
                 if hasattr(item, "model_dump"):
@@ -975,6 +982,11 @@ def extract_multimodal_content(
                         audios.append(audio_url)
                     elif isinstance(audio_url, dict):
                         audios.append(audio_url.get("url", ""))
+
+                else:  # unreachable after normalize_chat_content; never skip
+                    raise unsupported_part(
+                        item_type, "chat completions", CHAT_PART_TYPES
+                    )
 
             # Combine text parts
             combined_text = "\n".join(text_parts) if text_parts else ""
