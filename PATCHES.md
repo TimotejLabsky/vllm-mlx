@@ -5128,3 +5128,34 @@ Measured on the Studio in a standalone `generate_step` loop (not the server): Qw
 - `test_fork_invariants.py::test_193_*` pins the loop hook, the class-preserving flag, the spill filter and a vlm `CacheList` round trip.
 - Full suite: 5810 passed locally (mlx-vlm 0.7.8).
 - **Not run:** a real-server check. No small VLM is cached on the laptop, and the Studio is out of scope for this lane. Pending: `scripts/fork/e2e_*` on a spare port with `--ssd-cache-dir` and a small `--cache-memory-mb` on Inkling (fill, evict, re-send, then check `[ssd_promote]` and `cached_tokens`). Until then, no route should set `--ssd-cache-dir` on an MLLM route.
+
+## 194. `patch: mllm-cache-budget` — the MLLM prefix-cache budget is a share of the working set minus the model's weights, not of free memory
+
+**Files:** `vllm_mlx/memory_cache.py` (`MemoryCacheConfig.budget_basis` / `resident_model_bytes`, `_get_working_set_memory`, `model_weight_bytes`), `vllm_mlx/mllm_scheduler.py` (`_ensure_batch_generator`), `tests/test_mllm_cache_budget.py` (new), `tests/test_fork_invariants.py`.
+
+**Why:** issue #163. The issue's claim is confirmed in code. Without `--cache-memory-mb`, `compute_memory_limit` took `max_memory_percent` of `psutil.virtual_memory().available` at the moment the cache was built. An MLLM route's budget therefore depended on what else happened to be resident when it started. Inkling got 1.56 GB with other routes co-resident, so entries over about 43K tokens were refused (`Cache entry too large`, #152). The startup log says "20% of RAM", but the number is 20 % of memory that was *free* at the time. GLM-4.6V and Qwen3-VL set no explicit budget, so the same thing applies to them.
+
+**What:**
+- `MemoryCacheConfig` gains `budget_basis`, defaulting to `"available"`, which leaves the text path (`scheduler.py`'s construction) byte-identical.
+- The MLLM scheduler passes `"working_set"` together with `resident_model_bytes = model_weight_bytes(self.model)`, the sum of the loaded model's parameter `nbytes`.
+- The budget is then `percent × (recommended working set − weights)`. The working set is the Metal `max_recommended_working_set_size`, the same ceiling the #48 watermark uses. Where Metal can't be read, total RAM stands in for it. The result is floored at the existing 100 MB minimum. If neither the working set nor total RAM can be read, it falls back to the old available-memory basis.
+- The inputs are logged once per cache: `[cache_budget] prefix cache 20% of (recommended working set X GB - model weights Y GB) = Z MB`.
+- An explicit `--cache-memory-mb` still overrides everything.
+- The budget no longer shrinks when a co-resident model is loaded. Under real pressure the MLLM path's #48 relief still evicts cache entries, so the budget is a ceiling, not a reservation.
+
+**Infra (not in this repo):** give every MLLM route an explicit `--cache-memory-mb`. The new default is a safety net, not a tuned value.
+
+**Upstream:** offerable (upstream has the same available-memory basis).
+
+**Verification:** `tests/test_mllm_cache_budget.py` (9 tests) covers:
+- the budget is identical at 2 GB and 40 GB free;
+- the inputs are logged;
+- an explicit MB value wins;
+- weights larger than the working set floor at the minimum;
+- an unreadable working set falls back to available memory;
+- the text default is unchanged;
+- an unknown basis is rejected;
+- the weight-byte sum;
+- the scheduler wires the basis.
+
+`test_fork_invariants.py::test_194_*` pins the MLLM basis and the text default. Full suite: 5820 passed locally. The laptop reports a 25.0 GB working set. On the 64 GB Studio (`iogpu.wired_limit_mb` raised) the expected default for a ~15 GB model is about 9 GB, against 1.56 GB before; check the `[cache_budget]` line on the first deploy.

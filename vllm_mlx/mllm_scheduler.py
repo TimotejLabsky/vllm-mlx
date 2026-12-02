@@ -335,7 +335,7 @@ class MLLMScheduler:
         if self.batch_generator is None:
             from mlx_lm.sample_utils import make_sampler
 
-            from .memory_cache import MemoryCacheConfig
+            from .memory_cache import MemoryCacheConfig, model_weight_bytes
 
             # Default sampler (can be overridden per-request in future)
             sampler = make_sampler(temp=0.7, top_p=0.9)
@@ -346,7 +346,12 @@ class MLLMScheduler:
             # the model always receives normal KVCache with plain arrays.
             prefix_cache_config = None
             if self.config.enable_prefix_cache and self.config.use_memory_aware_cache:
+                # (#194) A percentage of the working set minus this model's
+                # weights, not of memory free at startup: Inkling got 1.56 GB
+                # with other routes co-resident.
                 prefix_cache_config = MemoryCacheConfig(
+                    budget_basis="working_set",
+                    resident_model_bytes=model_weight_bytes(self.model),
                     max_memory_mb=self.config.prefix_cache_memory_mb,
                     max_memory_percent=self.config.prefix_cache_memory_percent,
                     kv_quantize=self.config.kv_cache_quantization,

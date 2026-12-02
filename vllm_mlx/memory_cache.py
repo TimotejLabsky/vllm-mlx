@@ -77,6 +77,39 @@ def _get_available_memory() -> int:
         return 0
 
 
+def _get_working_set_memory() -> tuple[int, str]:
+    """(#194) A memory size that does not depend on what else is loaded:
+    the Metal device's recommended working set (what the #48 watermark
+    and the OOM wall are measured against), else total RAM. ``(0, "")``
+    when neither can be read."""
+    try:
+        import mlx.core as mx
+
+        ws = int(mx.device_info().get("max_recommended_working_set_size") or 0)
+        if ws > 0:
+            return ws, "recommended working set"
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().total), "total RAM"
+    except Exception:
+        return 0, ""
+
+
+def model_weight_bytes(model: Any) -> int:
+    """(#194) Bytes of a loaded model's parameters (0 when unknown)."""
+    try:
+        from mlx.utils import tree_flatten
+
+        return int(
+            sum(getattr(v, "nbytes", 0) for _, v in tree_flatten(model.parameters()))
+        )
+    except Exception:
+        return 0
+
+
 def _array_memory(arr) -> int:
     """
     Estimate array memory from shape+dtype without triggering lazy eval.
@@ -227,6 +260,14 @@ class MemoryCacheConfig:
         kv_group_size: Group size for KV cache quantization.
         kv_min_quantize_tokens: Minimum sequence length for quantization to apply.
         min_prefix_tokens: Minimum cached prefix length eligible for reuse.
+        budget_basis: (#194) What ``max_memory_percent`` is a percentage of
+            when ``max_memory_mb`` is unset. ``"available"`` (default, the
+            text path): memory free when the cache is built.
+            ``"working_set"`` (the MLLM path): the device's recommended
+            working set (else total RAM) minus ``resident_model_bytes``,
+            which does not depend on what else happened to be loaded.
+        resident_model_bytes: (#194) The loaded model's weight bytes,
+            subtracted under ``"working_set"``.
     """
 
     max_memory_mb: int | None = None
@@ -238,8 +279,15 @@ class MemoryCacheConfig:
     kv_group_size: int = 64
     kv_min_quantize_tokens: int = 256
     min_prefix_tokens: int = 128
+    budget_basis: str = "available"
+    resident_model_bytes: int = 0
 
     def __post_init__(self) -> None:
+        if self.budget_basis not in ("available", "working_set"):
+            raise ValueError(
+                "budget_basis must be 'available' or 'working_set', "
+                f"got {self.budget_basis!r}"
+            )
         if not 0.0 < self.max_memory_percent <= 1.0:
             raise ValueError(
                 f"max_memory_percent must be in (0, 1], got {self.max_memory_percent}"
@@ -264,6 +312,22 @@ class MemoryCacheConfig:
         """
         if self.max_memory_mb is not None:
             return self.max_memory_mb * _BYTES_PER_MB
+
+        if self.budget_basis == "working_set":
+            total, source = _get_working_set_memory()
+            if total > 0:
+                headroom = max(0, total - self.resident_model_bytes)
+                limit = max(int(headroom * self.max_memory_percent), _MIN_MEMORY_BYTES)
+                logger.info(
+                    "[cache_budget] prefix cache %.0f%% of (%s %.1f GB - model "
+                    "weights %.1f GB) = %.1f MB",
+                    self.max_memory_percent * 100,
+                    source,
+                    total / _BYTES_PER_MB / 1024,
+                    self.resident_model_bytes / _BYTES_PER_MB / 1024,
+                    limit / _BYTES_PER_MB,
+                )
+                return limit
 
         available = _get_available_memory()
         if available > 0:

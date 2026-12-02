@@ -5235,3 +5235,19 @@ def test_193_mllm_ssd_tier_is_read_back_and_preserves_cache_classes(tmp_path):
     assert type(back) is vlm_cache.CacheList
     assert [type(c) for c in back.caches] == [vlm_cache.KVCache, vlm_cache.ArraysCache]
     assert back.caches[0].offset == 3
+
+
+def test_194_mllm_cache_budget_is_not_a_share_of_free_memory():
+    """The MLLM prefix-cache budget must be a share of the working set minus
+    the model's weights: a share of memory FREE at startup made Inkling's
+    budget 1.56 GB whenever other routes were co-resident (issue #163). The
+    text path keeps its default basis."""
+    import inspect
+
+    from vllm_mlx import mllm_scheduler
+    from vllm_mlx.memory_cache import MemoryCacheConfig
+
+    src = inspect.getsource(mllm_scheduler.MLLMScheduler._ensure_batch_generator)
+    assert 'budget_basis="working_set"' in src
+    assert "resident_model_bytes=model_weight_bytes(self.model)" in src
+    assert MemoryCacheConfig().budget_basis == "available"
