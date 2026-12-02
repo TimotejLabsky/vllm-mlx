@@ -321,14 +321,14 @@ class MLLMScheduler:
         (e.g., Gemma 4 has <turn|>=106, <|tool_response>=50 as EOS, declared
         only in the config EOS list — never as ``tokenizer.eos_token``.)
         """
-        from .utils.tokenizer import collect_eos_token_ids
+        from .utils.tokenizer import collect_stop_token_ids
 
         tokenizer = (
             self.processor.tokenizer
             if hasattr(self.processor, "tokenizer")
             else self.processor
         )
-        return collect_eos_token_ids(tokenizer)
+        return collect_stop_token_ids([tokenizer])  # (#191) shared w/ text
 
     def _ensure_batch_generator(self) -> None:
         """Ensure batch generator exists."""

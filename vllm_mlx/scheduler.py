@@ -1576,32 +1576,17 @@ class Scheduler:
         self._detokenizer_pool.pop(request_id, None)
 
     def _get_stop_tokens(self) -> Set[int]:
-        """Get stop token IDs from tokenizer or processor."""
-        stop_tokens = set()
-        # Check both the processor/tokenizer and the actual tokenizer
-        for tok in [self.tokenizer, self._actual_tokenizer]:
-            if tok is None:
-                continue
-            if hasattr(tok, "eos_token_id") and tok.eos_token_id is not None:
-                if isinstance(tok.eos_token_id, list):
-                    stop_tokens.update(tok.eos_token_id)
-                else:
-                    stop_tokens.add(tok.eos_token_id)
-            if hasattr(tok, "eos_token_ids") and tok.eos_token_ids is not None:
-                if isinstance(tok.eos_token_ids, (list, set, tuple)):
-                    stop_tokens.update(tok.eos_token_ids)
-                else:
-                    # Handle case where eos_token_ids is a single int
-                    stop_tokens.add(tok.eos_token_ids)
-        # Per-route extra terminators (fork #122, VLLM_MLX_EXTRA_EOS_TOKENS).
-        from .utils.tokenizer import extra_eos_token_ids
+        """Stop token ids: the shared helper the MLLM scheduler uses (#191) —
+        both tokenizer views' eos ids, the config / generation_config EOS
+        lists, and VLLM_MLX_EXTRA_EOS_TOKENS (#122)."""
+        from .utils.tokenizer import collect_stop_token_ids
 
-        source = getattr(self, "_actual_tokenizer", None) or getattr(
-            self, "tokenizer", None
+        return collect_stop_token_ids(
+            [
+                getattr(self, "_actual_tokenizer", None),
+                getattr(self, "tokenizer", None),
+            ]
         )
-        if source is not None:
-            stop_tokens.update(extra_eos_token_ids(source))
-        return stop_tokens
 
     def _create_batch_generator(
         self, sampling_params: SamplingParams

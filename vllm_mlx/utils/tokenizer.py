@@ -107,19 +107,37 @@ def collect_eos_token_ids(tokenizer, model_path=None) -> set:
     Returns:
         Set of EOS token ids; may be empty if nothing is declared anywhere.
     """
+    return collect_stop_token_ids([tokenizer], model_path)
+
+
+def collect_stop_token_ids(tokenizers, model_path=None) -> set:
+    """The one EOS-collection helper both batched schedulers use (#191).
+
+    :func:`collect_eos_token_ids` over several views of one tokenizer (the
+    text scheduler holds an mlx-lm ``TokenizerWrapper`` and the HF tokenizer
+    inside it): their ``eos_token_id(s)`` are unioned, while the config files
+    and ``VLLM_MLX_EXTRA_EOS_TOKENS`` are read once, through the first
+    tokenizer that has a path / that is not None.
+    """
+    tokenizers = [t for t in tokenizers if t is not None]
     eos_ids: set[int] = set()
 
-    for attr in ("eos_token_id", "eos_token_ids"):
-        value = getattr(tokenizer, attr, None)
-        if value is None:
-            continue
-        if isinstance(value, (list, set, tuple)):
-            eos_ids.update(int(v) for v in value)
-        else:
-            eos_ids.add(int(value))
+    for tokenizer in tokenizers:
+        for attr in ("eos_token_id", "eos_token_ids"):
+            value = getattr(tokenizer, attr, None)
+            if value is None:
+                continue
+            if isinstance(value, (list, set, tuple)):
+                eos_ids.update(int(v) for v in value)
+            else:
+                eos_ids.add(int(value))
 
     if model_path is None:
-        model_path = getattr(tokenizer, "name_or_path", None)
+        for tokenizer in tokenizers:
+            name = getattr(tokenizer, "name_or_path", None)
+            if isinstance(name, (str, os.PathLike)) and str(name):
+                model_path = name
+                break
     if model_path:
         for config_name in ("config.json", "generation_config.json"):
             config_path = Path(model_path) / config_name
@@ -140,7 +158,8 @@ def collect_eos_token_ids(tokenizer, model_path=None) -> set:
             elif config_eos is not None:
                 eos_ids.add(int(config_eos))
 
-    eos_ids.update(extra_eos_token_ids(tokenizer))
+    if tokenizers:
+        eos_ids.update(extra_eos_token_ids(tokenizers[0]))
     return eos_ids
 
 

@@ -5222,3 +5222,23 @@ def test_190_mllm_step_error_ends_every_stream_and_names_oom():
     final = sched.output_queues["r"].get_nowait()
     assert final.finished and final.error_kind == "oom"
     assert (sched.generation_recoveries, sched.recovery_aborted_requests) == (1, 1)
+
+
+def test_191_text_and_mllm_stop_tokens_share_one_helper(tmp_path, monkeypatch):
+    """Both batched schedulers must take their stop set from the shared
+    helper, so a config-only EOS id stops the text path too. Upstream's
+    text ``_get_stop_tokens`` reads only the tokenizers' attributes."""
+    import json
+
+    from vllm_mlx.mllm_scheduler import MLLMScheduler
+    from vllm_mlx.scheduler import Scheduler
+    from vllm_mlx.utils.tokenizer import EXTRA_EOS_ENV
+
+    monkeypatch.delenv(EXTRA_EOS_ENV, raising=False)
+    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": [1, 106]}))
+    tok = SimpleNamespace(eos_token_id=1, name_or_path=str(tmp_path))
+    text = Scheduler.__new__(Scheduler)
+    text.tokenizer = text._actual_tokenizer = tok
+    mllm = SimpleNamespace(processor=SimpleNamespace(tokenizer=tok))
+    assert Scheduler._get_stop_tokens(text) == {1, 106}
+    assert MLLMScheduler._get_stop_tokens(mllm) == {1, 106}
