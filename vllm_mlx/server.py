@@ -116,6 +116,7 @@ from .api.responses_models import (
     ResponseContentPartAddedEvent,
     ResponseContentPartDoneEvent,
     ResponseCreatedEvent,
+    ResponseError,
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionCallItem,
     ResponseFunctionCallOutputItem,
@@ -3297,11 +3298,17 @@ def _prepare_responses_request(
     request: ResponsesRequest,
     *,
     validate_remote_media: bool = True,
+    engine: BaseEngine | None = None,
 ) -> tuple[BaseEngine, ChatCompletionRequest, list[dict], dict]:
-    """Prepare a Responses request for execution on the chat engine."""
+    """Prepare a Responses request for execution on the chat engine.
+
+    *engine* is the one ``create_response`` leased for this request (#186);
+    ``get_engine()`` is only the fallback for direct callers.
+    """
     _validate_model_name(request.model)
     _validate_muse_glimmer_tool_names(request.tools)
-    engine = get_engine()
+    if engine is None:
+        engine = get_engine()
     chat_request = _responses_request_to_chat_request(request)
 
     if chat_request.messages:
@@ -3351,15 +3358,25 @@ def _prepare_streaming_responses_request(
 async def _run_responses_request(
     request: ResponsesRequest,
     raw_request: Request,
+    *,
+    engine: BaseEngine | None = None,
+    timeout: float | None = None,
+    timeout_detail_seconds: float | None = None,
 ) -> tuple[ResponseObject | None, list[dict]]:
-    """Execute a Responses API request against the backend chat engine."""
-    engine, chat_request, messages, chat_kwargs = _prepare_responses_request(request)
+    """Execute a Responses API request against the backend chat engine.
 
-    timeout = _default_timeout
+    #186: ``create_response`` passes the leased *engine* and the REMAINING
+    request budget as *timeout*, as the chat path does.
+    """
+    engine, chat_request, messages, chat_kwargs = _prepare_responses_request(
+        request, engine=engine
+    )
+
     output = await _wait_with_disconnect(
         engine.chat(messages=messages, **chat_kwargs),
         raw_request,
-        timeout=timeout,
+        timeout=timeout if timeout is not None else _default_timeout,
+        timeout_detail_seconds=timeout_detail_seconds,
     )
     if output is None:
         return None, []
@@ -3408,14 +3425,25 @@ async def _run_responses_request(
     return response_object, persisted_messages
 
 
-async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[str]:
-    """Execute a Responses API request and stream SSE events incrementally."""
-    engine, chat_request, messages, chat_kwargs = _prepare_streaming_responses_request(
-        request
-    )
+async def _stream_responses_events(
+    request: ResponsesRequest,
+    *,
+    prepared: tuple | None = None,
+    response_id: str | None = None,
+    progress: dict | None = None,
+) -> AsyncIterator[str]:
+    """Execute a Responses API request and stream SSE events incrementally.
+
+    Happy path only: failures become Responses error/terminal events in
+    :func:`_stream_responses_request` (#186). Every yielded frame is ONE
+    event carrying the next ``sequence_number``; the wrapper relies on that.
+    """
+    if prepared is None:
+        prepared = _prepare_streaming_responses_request(request)
+    engine, chat_request, messages, chat_kwargs = prepared
     tool_request_context = chat_request.model_dump()
 
-    response_id = _new_response_item_id("resp")
+    response_id = response_id or _new_response_item_id("resp")
     sequence = 1
     base_response = _build_response_object(
         request=request,
@@ -3568,12 +3596,19 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         return content
 
     async for output in engine.stream_chat(messages=messages, **chat_kwargs):
+        _raise_if_generation_error(output)  # #186, as stream_chat_completion
         last_output = output
         finish_reason = output.finish_reason
         if hasattr(output, "prompt_tokens") and output.prompt_tokens:
             prompt_tokens = output.prompt_tokens
         if hasattr(output, "completion_tokens") and output.completion_tokens:
             completion_tokens = output.completion_tokens
+        if progress is not None:  # #186: usage for the wrapper's metrics
+            progress.update(
+                outputs=progress.get("outputs", 0) + 1,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
 
         delta_text = output.new_text or ""
         output_finished = bool(getattr(output, "finished", False))
@@ -3879,6 +3914,146 @@ async def _stream_responses_request(request: ResponsesRequest) -> AsyncIterator[
         "response.completed",
         ResponseCompletedEvent(sequence_number=sequence, response=response_object),
     )
+
+
+def _responses_stream_error_events(
+    request: ResponsesRequest,
+    response_id: str,
+    sequence: int,
+    exc: BaseException,
+    progress: dict,
+) -> list[str]:
+    """The ``error`` event plus the ``response.failed`` terminal (#186).
+
+    Same role as :func:`_stream_error_chunk` + ``[DONE]`` on the chat path
+    (#91/#104): the 200 is long gone, so the body itself has to say the turn
+    failed. A :class:`GenerationAborted` is reported as retryable
+    (``server_is_overloaded``, a code Responses clients retry on); anything
+    else gets the payload of :func:`_stream_error_payload` (an
+    ``HTTPException`` keeps its client-facing detail, the rest is generic).
+    """
+    extra: dict = {}
+    if isinstance(exc, GenerationAborted):
+        code, message = "server_is_overloaded", str(exc)
+        extra = {
+            "error": exc.code,
+            "kind": exc.kind,
+            "retry_after": exc.retry_after_s,
+        }
+    else:
+        payload = _stream_error_payload(exc)
+        code = "server_error" if payload["code"] >= 500 else "invalid_request"
+        message = payload["message"]
+    error_event = {
+        "type": "error",
+        "sequence_number": sequence,
+        "code": code,
+        "message": message,
+        "param": None,
+        "request_id": response_id,
+        **extra,
+    }
+    failed = _build_response_object(
+        request=request,
+        output_items=[],
+        prompt_tokens=progress.get("prompt_tokens", 0),
+        completion_tokens=progress.get("completion_tokens", 0),
+        finish_reason=None,
+        response_id=response_id,
+    )
+    failed.status = "failed"
+    failed.error = ResponseError(code=code, message=message)
+    return [
+        _responses_sse_event("error", error_event),
+        _responses_sse_event(
+            "response.failed",
+            {
+                "type": "response.failed",
+                "sequence_number": sequence + 1,
+                "response": failed.model_dump(mode="json"),
+            },
+        ),
+    ]
+
+
+async def _stream_responses_request(
+    request: ResponsesRequest,
+    *,
+    prepared: tuple | None = None,
+    metrics_tracker=None,
+) -> AsyncIterator[str]:
+    """Stream a Responses request with the chat path's failure contract (#186).
+
+    ``_ensure_sse_terminal`` matches one fixed terminal frame (``[DONE]``,
+    ``message_stop``), but a Responses stream ends in ``response.completed``,
+    which carries the whole response, so the guarantee lives here, mirroring
+    ``stream_chat_completion``'s except/finally. A mid-stream engine
+    exception or :class:`GenerationAborted` ends the body with an ``error``
+    event and a ``response.failed`` terminal instead of just stopping (the
+    silent-empty-turn class #91/#104 closed for chat), and the metrics
+    tracker is always finished.
+    """
+    response_id = _new_response_item_id("resp")
+    progress: dict = {}
+    frames = 0
+    terminal_seen = False
+    result_label = "success"
+    events = _stream_responses_events(
+        request, prepared=prepared, response_id=response_id, progress=progress
+    )
+    try:
+        async for frame in events:
+            if metrics_tracker is not None and progress.get("outputs"):
+                metrics_tracker.observe_ttft()
+            frames += 1
+            terminal_seen = frame.startswith(
+                ("event: response.completed\n", "event: response.failed\n")
+            )
+            yield frame
+    except (asyncio.CancelledError, GeneratorExit):
+        # Never yield here — see the note in stream_chat_completion.
+        result_label = "cancelled"
+        raise
+    except Exception as exc:
+        result_label = (
+            _metrics_result_from_status(exc.status_code)
+            if isinstance(exc, HTTPException)
+            else "error"
+        )
+        if isinstance(exc, GenerationAborted):
+            # Expected; the scheduler already logged it with its traceback.
+            logger.warning(
+                "Responses stream aborted by the engine after %d token(s) "
+                "(id=%s): %s",
+                progress.get("completion_tokens", 0),
+                response_id,
+                exc.kind,
+            )
+        else:
+            logger.exception(
+                "Responses stream failed after %d token(s) (id=%s)",
+                progress.get("completion_tokens", 0),
+                response_id,
+            )
+        if not terminal_seen:
+            for event in _responses_stream_error_events(
+                request, response_id, frames + 1, exc, progress
+            ):
+                yield event
+        if not isinstance(exc, GenerationAborted):
+            raise
+    finally:
+        # Close the inner generator now (and with it engine.stream_chat, whose
+        # finally aborts the request) rather than whenever GC finalizes it.
+        try:
+            await events.aclose()
+        finally:
+            if metrics_tracker is not None:
+                metrics_tracker.finish(
+                    result=result_label,
+                    prompt_tokens=progress.get("prompt_tokens", 0),
+                    completion_tokens=progress.get("completion_tokens", 0),
+                )
 
 
 def _responses_sse_event(event_type: str, payload: BaseModel | dict) -> str:
@@ -6999,25 +7174,86 @@ async def create_response(request: ResponsesRequest, raw_request: Request):
             detail=_OUTLINES_BACKEND_UNAVAILABLE_DETAIL,
         )
     await _preflight_response_format_backend(raw_request)
+    # #186: the same lease / busy probe / metrics / request budget /
+    # error-frame contract as chat, completions and anthropic.
+    _validate_model_name(request.model)
+    tracker = _metrics.track_inference("responses", stream=request.stream)
+    total_timeout, deadline = _start_request_budget(None)
+    engine = await _acquire_default_engine_for_request(
+        raw_request,
+        total_timeout=total_timeout,
+        deadline=deadline,
+        model=request.model,
+    )
+    if engine is None:
+        tracker.finish(result="client_closed")
+        return Response(status_code=499)
+    release_on_exit = True
     try:
         if request.stream:
-            chat_request = _responses_request_to_chat_request(request)
-            _validate_remote_media_urls(chat_request.messages)
-            return StreamingResponse(
-                _disconnect_guard(_stream_responses_request(request), raw_request),
+            try:
+                # Prepared eagerly (URL validation included) so a bad
+                # request is still a 4xx, not an error event after a 200.
+                prepared = _prepare_responses_request(request, engine=engine)
+            except UnsafeRemoteURLError as exc:
+                tracker.finish(result="client_error")
+                _raise_remote_media_http_error(exc)
+            except HTTPException as exc:
+                tracker.finish(result=_metrics_result_from_status(exc.status_code))
+                raise
+            _probe_engine_busy(engine, tracker, "stream-responses")
+            response = StreamingResponse(
+                _disconnect_guard(
+                    _stream_responses_request(
+                        request, prepared=prepared, metrics_tracker=tracker
+                    ),
+                    raw_request,
+                    cleanup=_make_release_cleanup(raw_request),
+                    timeout=total_timeout,
+                ),
                 media_type="text/event-stream",
             )
+            release_on_exit = False
+            return response
 
-        response_object, _persisted_messages = await _run_responses_request(
-            request, raw_request
+        try:
+            response_object, _persisted_messages = await _run_responses_request(
+                request,
+                raw_request,
+                engine=engine,
+                timeout=_remaining_request_timeout(total_timeout, deadline),
+                timeout_detail_seconds=total_timeout,
+            )
+        except UnsafeRemoteURLError as exc:
+            tracker.finish(result="client_error")
+            _raise_remote_media_http_error(exc)
+        except HTTPException as exc:
+            tracker.finish(result=_metrics_result_from_status(exc.status_code))
+            raise
+        except EngineBusy as exc:
+            tracker.finish(result="busy")
+            _raise_engine_busy(exc)
+        except GenerationAborted as exc:
+            tracker.finish(result="error")
+            _raise_generation_aborted(exc)
+        except (MediaNotSupported, PromptTooLong) as exc:
+            tracker.finish(result="error")
+            _raise_prompt_too_long(exc)
+
+        if response_object is None:
+            tracker.finish(result="client_closed")
+            return Response(status_code=499)
+
+        usage = response_object.usage
+        tracker.finish(
+            result="success",
+            prompt_tokens=usage.input_tokens if usage else 0,
+            completion_tokens=usage.output_tokens if usage else 0,
         )
-    except UnsafeRemoteURLError as exc:
-        _raise_remote_media_http_error(exc)
-
-    if response_object is None:
-        return Response(status_code=499)
-
-    return response_object
+        return response_object
+    finally:
+        if release_on_exit:
+            await _release_engine_for_request(raw_request)
 
 
 def _get_forced_tool_name(tool_choice) -> str | None:

@@ -5189,3 +5189,33 @@ def test_185_dflash_drafter_runs_the_block_driver_and_guards_finishing_rows():
     step = inspect.getsource(mllm_dspark.install_dspark_mllm)
     assert "any(t in batch_gen.stop_tokens for t in pending)" in step
     assert 'reason = "finishing_row"' in step
+
+
+def test_186_responses_runs_under_the_chat_guards():
+    """/v1/responses bypassed every guard the other endpoints use: no engine
+    lease (idle-unload missed it, registry mode ignored request.model), no
+    busy probe, no metrics, the full timeout instead of the remaining budget,
+    and a stream that died after its 200 just stopped (the #91/#104 silent
+    empty turn). A rebase taking upstream's create_response brings it back."""
+    import inspect
+
+    import vllm_mlx.server as srv
+
+    route = inspect.getsource(srv.create_response)
+    for needle in (
+        "_acquire_default_engine_for_request(",
+        "_release_engine_for_request(",
+        "_probe_engine_busy(",
+        "track_inference(",
+        "_remaining_request_timeout(",
+        "cleanup=_make_release_cleanup(",
+        "_stream_responses_request(",
+        "except GenerationAborted",
+    ):
+        assert needle in route, needle
+    wrapper = inspect.getsource(srv._stream_responses_request)
+    assert "_responses_stream_error_events(" in wrapper
+    assert "metrics_tracker.finish(" in wrapper
+    assert "_raise_if_generation_error(output)" in inspect.getsource(
+        srv._stream_responses_events
+    )
