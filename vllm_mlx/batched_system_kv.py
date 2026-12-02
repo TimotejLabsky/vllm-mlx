@@ -41,6 +41,7 @@ from collections import OrderedDict
 from typing import Any, Optional
 
 from . import vision_unified as _vu
+from .batched_settings import BatchedKVSettings, parse_word_flag
 from .cache_state_compat import legacy_state
 from .memory_pressure import PressureManager
 
@@ -69,24 +70,8 @@ ENABLE_ENV = "VLLM_MLX_BATCHED_SYSTEM_KV"
 
 
 def batched_system_kv_enabled() -> bool:
-    return os.environ.get(ENABLE_ENV, "").lower() in ("1", "true", "yes")
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, "") or default)
-    except ValueError:
-        return default
-
-
-def _env_float(name: str) -> Optional[float]:
-    raw = os.environ.get(name, "")
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return None
+    # Read at call time (maybe_create), same rule as BatchedKVSettings.enabled.
+    return parse_word_flag(os.environ.get(ENABLE_ENV), strip=False)
 
 
 def _int_field(obj: Any, name: str) -> int:
@@ -97,13 +82,18 @@ def _int_field(obj: Any, name: str) -> int:
         return 0
 
 
-def _attention_geometry(model: Any) -> Optional[tuple]:
+def _attention_geometry(model: Any, override: Optional[str] = None) -> Optional[tuple]:
     """(#150) ``(heads, kv_heads, head_dim)`` of the model's full-attention
     layers, read from its mlx-lm ``ModelArgs`` — the ``text_config`` for
     VLM-shaped checkpoints (qwen3_5, gemma3, …), the flat args otherwise.
     ``VLLM_MLX_BATCHED_ATTN_GEOMETRY=heads,kv_heads,head_dim`` overrides.
-    None when nothing is found: the chunk-transient term is then 0."""
-    raw = os.environ.get("VLLM_MLX_BATCHED_ATTN_GEOMETRY", "")
+    None when nothing is found: the chunk-transient term is then 0.
+    ``override`` is the already-read env value (#197); None reads the env."""
+    raw = (
+        os.environ.get("VLLM_MLX_BATCHED_ATTN_GEOMETRY", "")
+        if override is None
+        else override
+    )
     if raw:
         try:
             heads, kv_heads, head_dim = (int(x) for x in raw.split(","))
@@ -463,7 +453,17 @@ class BatchedSystemKV:
     ``make_prompt_cache`` objects, so nothing aliases the running batch.
     """
 
-    def __init__(self, model: Any, tokenizer: Any = None, idle_check=None):
+    def __init__(
+        self,
+        model: Any,
+        tokenizer: Any = None,
+        idle_check=None,
+        settings: Optional[BatchedKVSettings] = None,
+    ):
+        # (#197) every env knob below is parsed once, here, into one frozen
+        # BatchedKVSettings (batched_settings.py); the attributes are copies.
+        s = settings if settings is not None else BatchedKVSettings.from_env()
+        self.settings = s
         self._model = model
         self._lock = threading.Lock()
         self._entries: OrderedDict[int, dict] = OrderedDict()
@@ -486,31 +486,27 @@ class BatchedSystemKV:
         # by discard_pending / store); see open_match_memo.
         self._match_memo: OrderedDict[int, dict] = OrderedDict()
         self._match_memo_rid: dict[str, int] = {}
-        self.match_memo_on = _env_int("VLLM_MLX_BATCHED_MATCH_MEMO", 1) > 0
+        self.match_memo_on = s.match_memo_on
         self.match_memo_hits = 0
         self.match_memo_ssd_hits = 0
 
-        self.slots = max(1, _env_int("VLLM_MLX_SYSTEM_KV_SLOTS", 4))
-        self.ram_mb = _env_int("VLLM_MLX_SYSTEM_KV_RAM_MB", 0)
+        self.slots = s.slots
+        self.ram_mb = s.ram_mb
         # Dynamic RAM budget (#101): RAM_MB becomes the FLOOR; the bag may grow
         # into free headroom under the watermark (minus a prefill reserve), up
         # to RAM_MAX_MB. Needs RAM_MB > 0 and the watermark armed; otherwise
         # the static budget applies unchanged.
-        self.ram_dynamic = _env_int("VLLM_MLX_SYSTEM_KV_RAM_DYNAMIC", 0) > 0
-        self.ram_max_mb = _env_int("VLLM_MLX_SYSTEM_KV_RAM_MAX_MB", 0)
-        self.ram_reserve_mb = _env_int("VLLM_MLX_SYSTEM_KV_RAM_RESERVE_MB", 8192)
-        self.ckpt_capacity = max(1, _env_int("VLLM_MLX_SYSTEM_KV_CHECKPOINTS", 8))
-        self.partial_min = max(1, _env_int("VLLM_MLX_SYSTEM_KV_PARTIAL_MIN", 256))
-        self.ckpt_interval = max(
-            256, _env_int("VLLM_MLX_BATCHED_KV_CKPT_INTERVAL", 2048)
-        )
+        self.ram_dynamic = s.ram_dynamic
+        self.ram_max_mb = s.ram_max_mb
+        self.ram_reserve_mb = s.ram_reserve_mb
+        self.ckpt_capacity = s.ckpt_capacity
+        self.partial_min = s.partial_min
+        self.ckpt_interval = s.ckpt_interval
         # Message-boundary checkpoints (#88): minimum token distance between
         # accepted boundary splits, so a burst of short turns doesn't shred
         # the ladder (llama.cpp #24176 raised theirs 256 -> 8192; start at
         # the proven interval and tune from ladder data).
-        self.boundary_min_step = max(
-            0, _env_int("VLLM_MLX_BATCHED_KV_BOUNDARY_MIN_STEP", 2048)
-        )
+        self.boundary_min_step = s.boundary_min_step
         # request_id -> frozenset of ABSOLUTE message-boundary positions,
         # recorded at insert so capture_segment can flag boundary-aligned
         # checkpoints for the thinning policy.
@@ -525,16 +521,16 @@ class BatchedSystemKV:
         # translation llama.cpp #24176 dropped for the same reason).
         self._marker_ids: dict[str, tuple] = {}
         # Admission-gate budgets (0 = disabled). See should_defer_cobatch.
-        self.pad_waste_mb = _env_int("VLLM_MLX_BATCHED_PAD_WASTE_MB", 0)
+        self.pad_waste_mb = s.pad_waste_mb
         # Total padded-KV byte budget: effective concurrency floats on the
         # request mix instead of a fixed --max-num-seqs (deep contexts
         # serialize themselves, short ones batch up to the hard cap).
-        self.kv_budget_mb = _env_int("VLLM_MLX_BATCHED_KV_BUDGET_MB", 0)
+        self.kv_budget_mb = s.kv_budget_mb
         # (#102) floor for the admission gates' bytes/token: a freshly spawned
         # (or just-recovered) generator measures only the KV already
         # allocated, which prices not-yet-prefilled rows near zero. Set it to
         # the model's KV bytes/token (Qwen3.8-27B: 64 KiB).
-        self.bpt_floor_kb = _env_int("VLLM_MLX_BATCHED_BPT_FLOOR_KB", 0)
+        self.bpt_floor_kb = s.bpt_floor_kb
         # (#105) Solo-prefill guard. Every admission gate above prices
         # CO-batching; a request that finds nothing running is admitted
         # unexamined ("progress guarantee"), and #48 relief only acts between
@@ -545,8 +541,8 @@ class BatchedSystemKV:
         # recommended working set the projection must stay under — the OOM
         # wall, deliberately NOT the relief watermark (crossing that is
         # normal for a deep solo prefill, and relief handles it).
-        self.solo_transient_mb = _env_int("VLLM_MLX_BATCHED_SOLO_TRANSIENT_MB", 0)
-        self.solo_ceiling_pct = _env_int("VLLM_MLX_BATCHED_SOLO_CEILING_PCT", 95)
+        self.solo_transient_mb = s.solo_transient_mb
+        self.solo_ceiling_pct = s.solo_ceiling_pct
         self.solo_relief_passes = 0
         self.solo_rejections = 0
         # (#150, infra issue #847) The per-chunk transient is NOT a constant.
@@ -560,14 +556,12 @@ class BatchedSystemKV:
         # per admission; TRANSIENT_MB stays the fixed remainder.
         # ``VLLM_MLX_BATCHED_SCORE_BYTES_PER_PAIR`` overrides the probe
         # (0 disables the term). Priced only when a guard is armed.
-        self.attn_geometry = _attention_geometry(model)
+        self.attn_geometry = _attention_geometry(model, s.attn_geometry_override)
         self.score_bytes_per_pair = 0.0
-        override = _env_float("VLLM_MLX_BATCHED_SCORE_BYTES_PER_PAIR")
-        if override is not None:
-            self.score_bytes_per_pair = max(0.0, override)
+        if s.score_bytes_per_pair is not None:  # already clamped >= 0
+            self.score_bytes_per_pair = s.score_bytes_per_pair
         elif self.attn_geometry is not None and (
-            self.solo_transient_mb > 0
-            or _env_int("VLLM_MLX_BATCHED_PROJECTED_ADMISSION", 0) > 0
+            self.solo_transient_mb > 0 or s.projected_admission
         ):
             self.score_bytes_per_pair = _probe_score_bytes_per_pair(self.attn_geometry)
         # (#106) Two holes the 2026-09-17 OOMs (63.0-63.6 GB, three times in
@@ -585,10 +579,8 @@ class BatchedSystemKV:
         # active + merged padded copy + the new row's growth + its restore +
         # one chunk's transient against the OOM wall (the #105 knobs), make
         # room first, and DEFER - never reject - what still does not fit.
-        self.lazy_restore = _env_int("VLLM_MLX_BATCHED_LAZY_RESTORE", 0) > 0
-        self.projected_admission = (
-            _env_int("VLLM_MLX_BATCHED_PROJECTED_ADMISSION", 0) > 0
-        )
+        self.lazy_restore = s.lazy_restore
+        self.projected_admission = s.projected_admission
         self.lazy_restores = 0
         self.lazy_restore_misses = 0
         # (#131) Admission order (fork issue #44). FCFS pops the head and, when
@@ -599,14 +591,10 @@ class BatchedSystemKV:
         # aging credit and admits the first one the gates accept. Once the
         # oldest has waited SJF_MAX_WAIT_S it alone may be admitted (the
         # running set drains and it gets in) - no starvation.
-        self.admission_sjf = (
-            os.environ.get("VLLM_MLX_BATCHED_ADMISSION_ORDER", "fcfs").lower() == "sjf"
-        )
-        self.sjf_window = max(1, _env_int("VLLM_MLX_BATCHED_SJF_WINDOW", 8))
-        self.sjf_aging_tok_per_s = max(
-            0, _env_int("VLLM_MLX_BATCHED_SJF_AGING_TOK_PER_S", 100)
-        )
-        self.sjf_max_wait_s = max(0, _env_int("VLLM_MLX_BATCHED_SJF_MAX_WAIT_S", 240))
+        self.admission_sjf = s.admission_sjf
+        self.sjf_window = s.sjf_window
+        self.sjf_aging_tok_per_s = s.sjf_aging_tok_per_s
+        self.sjf_max_wait_s = s.sjf_max_wait_s
         self.sjf_reorders = 0
         self.sjf_holds = 0
         # (#131, fork issue #46a) a request that MISSED at enqueue is matched
@@ -627,7 +615,7 @@ class BatchedSystemKV:
         # prompt part ways with the closest cached chain, and how much of it is
         # re-prefilled? Answers whether think-stripping templates re-prefill
         # whole tool loops. Env-gated: it scans every entry and decodes text.
-        self.divergence_log = os.environ.get("VLLM_MLX_DIVERGENCE_LOG") == "1"
+        self.divergence_log = s.divergence_log
         self._tokenizer = tokenizer
         self.divergence_events = 0
         self.divergence_at_think = 0
@@ -641,12 +629,8 @@ class BatchedSystemKV:
         # INSIDE that chain's generated output and everything past the last
         # checkpoint before the split is re-prefilled. When the two sides
         # differ only in whitespace, splice the model's own tokens back in.
-        self.reconcile_generated_on = (
-            _env_int("VLLM_MLX_BATCHED_RECONCILE_GENERATED", 0) > 0
-        )
-        self.reconcile_max_tail = max(
-            0, _env_int("VLLM_MLX_BATCHED_RECONCILE_MAX_TAIL", 4096)
-        )
+        self.reconcile_generated_on = s.reconcile_generated_on
+        self.reconcile_max_tail = s.reconcile_max_tail
         self.reconcile_splices = 0
         self.reconcile_tokens_kept = 0
         self.reconcile_rejects = 0
@@ -654,9 +638,7 @@ class BatchedSystemKV:
         # arguments in another order (field 2026-11-18 07:42: Hermes sent
         # web_search's query before limit, the model wrote limit first; 21K
         # re-prefilled). Only inside generated spans, only same calls+values.
-        self.reconcile_tool_order_on = (
-            _env_int("VLLM_MLX_BATCHED_RECONCILE_TOOL_ORDER", 0) > 0
-        )
+        self.reconcile_tool_order_on = s.reconcile_tool_order_on
         self.reconcile_reorders = 0
         # (#117) SSD-vs-RAM-partial arbitration. ``fetch`` used to take ANY
         # RAM entry sharing >= PARTIAL_MIN tokens and only consulted the SSD on
@@ -666,9 +648,7 @@ class BatchedSystemKV:
         # re-prefilled ~3.7K tokens, 2026-09-25). The SSD candidate now wins
         # when its usable length beats the RAM restore position by more than
         # this many tokens (0 disables = old behaviour).
-        self.ssd_prefer_gain = max(
-            0, _env_int("VLLM_MLX_SYSTEM_KV_SSD_PREFER_GAIN", 512)
-        )
+        self.ssd_prefer_gain = s.ssd_prefer_gain
         self.ssd_preferred = 0
         # request_id -> LCP where a divergent restore stopped sharing the
         # donor's chain; the new prefill checkpoints THERE (#117) so the next
@@ -680,15 +660,13 @@ class BatchedSystemKV:
         # an entry (no checkpoint below the split yet). OFF by default, opt-in
         # per route (=1): armed, the split prefill changed a 9B hybrid's T=0
         # output (byte-identical on the 27B-8bit). Off = exactly #117 alone.
-        self.miss_cut_on = os.environ.get(
-            "VLLM_MLX_BATCHED_MISS_CUT", ""
-        ).strip().lower() in ("1", "true", "yes")
+        self.miss_cut_on = s.miss_cut_on
         self.miss_cuts = 0
         self.projected_defers = 0
         self.projected_relief_passes = 0
         # Ground-truth backstop: defer co-batching while MLX active memory
         # exceeds this percentage of the device's recommended working set.
-        self.mem_watermark_pct = _env_int("VLLM_MLX_BATCHED_MEM_WATERMARK_PCT", 0)
+        self.mem_watermark_pct = s.mem_watermark_pct
         self.admission_deferrals = 0
         # Memory-pressure relief (#48) — same watermark env as the admission
         # gate. Watermark math + relief loop live in the cache-agnostic
@@ -722,14 +700,16 @@ class BatchedSystemKV:
         # never share a directory — the store is single-writer.
         self._ssd = None
         gen_span_path = None
-        ssd_base = os.environ.get("VLLM_MLX_SSD_SYSTEM_KV_DIR")
+        ssd_base = s.ssd_dir
         if ssd_base:
             try:
                 from .system_kv_ssd import SystemKVSSDConfig, SystemKVSSDStore
 
-                max_gb = float(
-                    os.environ.get("VLLM_MLX_SSD_SYSTEM_KV_GB", "50") or 50
-                )
+                # (#197) an unparsable SSD float used to raise here and land
+                # in the except below; keep that: the tier is disabled.
+                if None in (s.ssd_gb, s.ssd_max_queued_gb, s.ssd_busy_write_s):
+                    raise ValueError("unparsable VLLM_MLX_SSD_SYSTEM_KV_* value")
+                max_gb = s.ssd_gb
                 cache_dir = os.path.join(
                     ssd_base, "batched-" + _model_slug(tokenizer)
                 )
@@ -739,12 +719,8 @@ class BatchedSystemKV:
                 # for hours, ~12 GB the bag never accounted for and relief
                 # never touched. Smaller cap, and a bounded wait after which
                 # a spill may be written while busy if memory allows.
-                queued_gb = float(
-                    os.environ.get("VLLM_MLX_SSD_SYSTEM_KV_MAX_QUEUED_GB", "4") or 4
-                )
-                busy_after = float(
-                    os.environ.get("VLLM_MLX_SSD_SYSTEM_KV_BUSY_WRITE_S", "30") or 0
-                )
+                queued_gb = s.ssd_max_queued_gb
+                busy_after = s.ssd_busy_write_s
                 self._ssd = SystemKVSSDStore(
                     SystemKVSSDConfig(
                         cache_dir=cache_dir,
@@ -775,7 +751,7 @@ class BatchedSystemKV:
 
         self._gen_spans = GenSpanRegistry(
             gen_span_path,
-            capacity=_env_int("VLLM_MLX_BATCHED_GEN_SPAN_MAX", 4096),
+            capacity=s.gen_span_max,
         )
         self.reconcile_registry_spans = 0
         self.reconcile_ssd_donors = 0
@@ -785,7 +761,7 @@ class BatchedSystemKV:
         # reload every turn since was re-prefilled. A grown chain now spills
         # once it is this many tokens past the longest copy already on disk.
         # 0 = the old behaviour.
-        self.spill_grown_delta = _env_int("VLLM_MLX_SSD_SPILL_GROWN_DELTA", 0)
+        self.spill_grown_delta = s.spill_grown_delta
         self.grown_spills = 0
         # (#171) SSD candidates dropped: a restore from them would land < partial_min
         self.ssd_unusable_skipped = 0
@@ -794,7 +770,7 @@ class BatchedSystemKV:
         # accounting classifier's one-off 2K prompts filled the 20 GB tier
         # (31 of 37 entries, 2026-11-19), evicting every Hermes/opencode
         # chain a reloaded route needs. 0 = spill everything (old behaviour).
-        self.spill_min_tokens = max(0, _env_int("VLLM_MLX_SSD_SPILL_MIN_TOKENS", 0))
+        self.spill_min_tokens = s.spill_min_tokens
         self.spill_skipped_small = 0
         # (#165) Turn affinity. An agent sends its next turn 1-5 s after the
         # previous one finished (tool execution). A background request queued
@@ -803,10 +779,8 @@ class BatchedSystemKV:
         # least TURN_HOLD_MIN_TOKENS finishes with nothing else running, only
         # a request that continues that chain is admitted for TURN_HOLD_S.
         # 0 = off.
-        self.turn_hold_s = _env_float("VLLM_MLX_BATCHED_TURN_HOLD_S") or 0.0
-        self.turn_hold_min_tokens = _env_int(
-            "VLLM_MLX_BATCHED_TURN_HOLD_MIN_TOKENS", 16384
-        )
+        self.turn_hold_s = s.turn_hold_s
+        self.turn_hold_min_tokens = s.turn_hold_min_tokens
         self._turn_hold = None  # (finished_at, chain tokens)
         self.turn_holds = 0
         self.turn_hold_hits = 0
@@ -2550,6 +2524,8 @@ class BatchedSystemKV:
                 "ram_max_mb": float(self.ram_max_mb),
                 "ram_reserve_mb": float(self.ram_reserve_mb),
                 "checkpoint_interval": self.ckpt_interval,
+                # (#197) effective env settings, keyed by variable name
+                "settings": self.settings.as_env_dict(),
                 **(
                     {"ssd": self._ssd.get_stats()}
                     if self._ssd is not None
@@ -2574,6 +2550,8 @@ def maybe_create(model: Any, tokenizer: Any, idle_check=None):
     if not batched_system_kv_enabled():
         return None
     kv = BatchedSystemKV(model, tokenizer=tokenizer, idle_check=idle_check)
+    # (#197) the effective non-default settings, once per cache.
+    logger.info("[batched_system_kv] settings: %s", kv.settings.log_line())
     logger.info(
         "[batched_system_kv] enabled: slots=%d ram_mb=%d "
         "ckpt_interval=%d partial_min=%d — replaces memory-aware cache",

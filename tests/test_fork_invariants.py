@@ -5189,3 +5189,24 @@ def test_185_dflash_drafter_runs_the_block_driver_and_guards_finishing_rows():
     step = inspect.getsource(mllm_dspark.install_dspark_mllm)
     assert "any(t in batch_gen.stop_tokens for t in pending)" in step
     assert 'reason = "finishing_row"' in step
+
+
+def test_197_batched_system_kv_reads_env_only_through_settings():
+    """#197: BatchedSystemKV's env knobs are parsed once into the frozen
+    BatchedKVSettings; a rebase that re-adds a scattered os.environ read in
+    __init__ would bypass the startup log and the /v1/status block."""
+    import dataclasses
+    import inspect
+
+    from vllm_mlx.batched_settings import BatchedKVSettings
+
+    init = inspect.getsource(BatchedSystemKV.__init__)
+    assert "os.environ" not in init and "_env_int(" not in init
+    assert "BatchedKVSettings.from_env()" in init
+    assert dataclasses.fields(BatchedKVSettings)  # frozen, field-per-env
+    assert BatchedKVSettings.__dataclass_params__.frozen
+    # the field default IS the unset parse (no default drift, issue #167)
+    assert BatchedKVSettings.from_env({}) == BatchedKVSettings()
+    kv = BatchedSystemKV(_FakeModel())
+    assert "settings" in kv.stats()
+    assert "settings: %s" in inspect.getsource(bkv.maybe_create)

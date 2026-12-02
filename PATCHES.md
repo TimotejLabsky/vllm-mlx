@@ -5091,3 +5091,29 @@ Measured on the Studio in a standalone `generate_step` loop (not the server): Qw
 - Speed (server log, same requests): JSON non-stream to completion **21.5 → 41.7 tok/s (1.94x)**, 2 concurrent 1.74x / 1.40x, tool call 1.16x, JSON stream 1.24x, code 1.11x, sampled code 0.98x, **prose 0.83x**. Ledger entry 2026-12-01/02.
 - **Incident while testing:** a first spare-port run gated only at start; the live 27B loaded mid-run and Metal OOM aborted 7 of its streams. The e2e now carries a whole-run watchdog (live heavy route loading, sustained critical pressure, swap growth), and the passing run used the freeze.
 - **Not run:** a real opencode session with the drafter on, and depth (~80K context).
+
+## 197. `patch: batched-settings` — the batched system-KV env vars are parsed once into one typed, frozen settings object, logged once and shown in `/v1/status`
+
+**Files:** `vllm_mlx/batched_settings.py` (new), `vllm_mlx/batched_system_kv.py` (`__init__`, `batched_system_kv_enabled`, `_attention_geometry`, `maybe_create`, `stats`), `tests/test_batched_settings.py` (new), `tests/test_fork_invariants.py`.
+
+**Why:** fork issue #166, step 1. `BatchedSystemKV.__init__` read 40 `VLLM_MLX_*` variables through scattered `_env_int` / `_env_float` / `os.environ.get` calls, each with its own clamp and quirks. There was no single place to see what a route actually runs with, and no way to tell from `/v1/status` which knobs a route set.
+
+**What:**
+- `BatchedKVSettings` is a frozen dataclass with one field per variable: env name, effective default, parse rule and a one-line doc in the field metadata. `from_env()` parses them all. `__init__` calls it once, at the same moment the old reads ran, and copies the values into the existing attributes, so nothing downstream changed. An explicit `settings=` argument overrides the env.
+- **Zero behaviour change.** Every parse quirk is kept:
+  - `int(raw or default)` with garbage falling back to the default, and the same clamps (`max(1, …)`, `max(256, …)`, `max(0, …)`).
+  - `MISS_CUT` strips whitespace before matching `1`/`true`/`yes`; `BATCHED_SYSTEM_KV` does not. `DIVERGENCE_LOG` must be exactly `"1"`. `ADMISSION_ORDER` is case-insensitive `sjf`.
+  - `SSD_SYSTEM_KV_BUSY_WRITE_S=""` means 0, not 30.
+  - A garbage `SSD_SYSTEM_KV_*` float still disables the SSD tier through the init's `except` (the parse yields `None` and the init re-raises).
+- `batched_system_kv_enabled()` still reads the env at call time, so `maybe_create` and the tests that monkeypatch it behave the same. `_attention_geometry(model, override=None)` still reads the env when it is called without an override (test #150).
+- **Startup log:** `maybe_create` logs one line, `[batched_system_kv] settings: <non-default VAR=value …>` (or `all defaults`).
+- **Status:** `stats()["settings"]` is additive. It maps each env name to its effective value, so `/v1/status` → `cache.settings` shows it. Non-finite floats become strings, so the status JSON stays strict.
+- **No default changes.** Promoting route-proven flags to defaults is issue #167 (Tim's decision). Step 2 (not here) moves the duplicate reads in `scheduler.py` (`BATCHED_MAX_QUEUE`, `MAX_PROMPT_TOKENS`), `mllm_scheduler.py`, `mllm_batch_generator.py` (`BATCHED_MEM_WATERMARK_PCT`, `MAX_PROMPT_TOKENS`), `system_kv.py` (`SYSTEM_KV_*`, `SSD_SYSTEM_KV_DIR/GB`) and `system_kv_ssd.py` (`SSD_SYSTEM_KV_MAX_ENTRIES`, `SSD_SUPERSEDE_SLACK`).
+
+**Upstream:** fork-only; the batched system-KV cache is fork-owned.
+
+**Verification:**
+- `tests/test_batched_settings.py` keeps the pre-#197 expressions, copied verbatim, as a table. For all 40 fields it asserts old == new, including type, over 34 inputs each: unset, empty, whitespace, `0`/`1`/negatives, clamp boundaries 255/256/257, floats, `1e3`, `nan`/`inf`, `1_000`, garbage, flag words, `sjf` variants and a path (1360 cases). It also covers the attributes wired from the settings, the explicit `settings=` override, the status block, garbage SSD floats still disabling the tier, the one startup log line, and strict-JSON safety.
+- `test_fork_invariants.py::test_197_*` pins: no `os.environ` / `_env_int` in `__init__`, the frozen dataclass, field default == unset parse, the status key, and the log line.
+- Full suite green: 7168 passed (laptop, mocked).
+- No real-server run: this is a pure parse refactor with no server-path behaviour change. The first deploy should show the `settings:` line in the route log and `cache.settings` in `/v1/status`.
