@@ -14,7 +14,7 @@ everything below it is the reasoning and the detail of each phase.
 | Phase | What | State |
 |---|---|---|
 | 0 | Land in-flight work, tag the last patch-stack state | not started |
-| 1 | Identity: detach, rename, metadata, NOTICE, conventions | not started |
+| 1 | New repository `mlx-loom`; old fork stays public, archived after cut-over | not started |
 | 2 | One engine: BatchedEngine only, SimpleEngine deleted | not started |
 | 3 | Feature cuts (decision per feature) | not started |
 | 4 | Own the structure: package rename, module split, formatting | not started |
@@ -40,8 +40,8 @@ everything below it is the reasoning and the detail of each phase.
 - **License:** Apache-2.0, unchanged. Upstream-derived files keep their
   headers; NOTICE states the lineage (derived from `waybarrios/vllm-mlx` at
   `93d58b1f`, itself inspired by vLLM) and that files were modified.
-- **No more rebases, no upstreaming.** `upstream` stays as a fetch-only
-  remote (`git remote set-url --push upstream DISABLED`). A wanted upstream
+- **No more rebases, no upstreaming.** In the new repo `upstream` is a
+  fetch-only remote (`git remote set-url --push upstream DISABLED`). A wanted upstream
   fix comes in with `git cherry-pick -x`.
 - **Borrowing from other engines** is allowed where the license permits —
   verified 2026-12-02: oMLX, vLLM, SGLang, LMCache = Apache-2.0; mlx, mlx-lm,
@@ -59,43 +59,64 @@ everything below it is the reasoning and the detail of each phase.
 
 ## Phase 0 — land what is in flight
 
-1. Merge (or close) the open wave-1 PRs #174–#180 and the wave-2 work. The
-   deletions in phase 2 touch the same files; doing them first would
-   conflict with every one. #174 already starts the dead-code work.
-2. Deploy and smoke as usual.
-3. Tag that commit `patch-stack-final`. It is the last state that is "a fork
-   of vllm-mlx", and the reference point for any later archaeology.
+The new repository was started from `2c378f4b` (deployed `main`,
+2026-12-02) without waiting for this, so phase 0 runs alongside phase 1:
 
-## Phase 1 — identity (no behaviour change)
+1. Merge (or close) the open wave-1 PRs #174–#180 and the wave-2 work **in
+   the old repo**, deploy and smoke as usual.
+2. Tag the resulting commit `patch-stack-final` in the old repo — the last
+   state that is "a fork of vllm-mlx".
+3. In mlx-loom, `git fetch fork && git merge fork/main` brings that work
+   across (an ordinary merge, not a rebase). **Phase 2 step 2.3 and later
+   wait for this merge**: they delete files the wave-1 PRs edit. Steps
+   2.0–2.2 and phase 1 do not collide with it.
 
-**1a. GitHub, done by Tim** (settings actions; can happen any time — open PRs
-and issues inside the repo survive both):
-- Detach: Settings → Danger Zone → *Leave fork network* (GitHub Support if
-  the option is not offered).
-- Rename: `gh repo rename mlx-loom --repo TimotejLabsky/vllm-mlx`. GitHub
-  redirects the old URL, so the Studio's `pip install git+…/vllm-mlx.git`
-  keeps working until the infra PR lands.
+## Phase 1 — a new repository (no behaviour change)
 
-**1b. One repo PR:**
+Revised 2026-12-02 (Tim): mlx-loom starts as a **new repository and a new
+local directory**; `TimotejLabsky/vllm-mlx` stays public and stays a fork of
+waybarrios. Nothing is detached, so no step in this plan is irreversible.
+
+**1a. Create it** (from deployed `main`, `2c378f4b`):
+- `gh repo create TimotejLabsky/mlx-loom --private` — a plain repository,
+  not a fork. Private while phases 2–4 run; public at `v0.1.0` (phase 5).
+- Push the **full history** of `main` so blame and every patch commit
+  survive (upstream's `v0.x` tags are not carried over — versions restart
+  at `0.1.0`). Fresh clone at `/Users/tim/develop/mlx-loom` with remotes
+  `origin` (mlx-loom), `fork` (the old repo, for the phase-0 merge) and
+  `upstream` (waybarrios, cherry-picks); the last two are fetch-only.
+- Copy the Claude memory directory to the new project path
+  (`~/.claude/projects/-Users-tim-develop-mlx-loom/memory/`).
+- Branch protection and CI secrets set up on the new repo.
+- Transfer only the issues that still matter after phase 2–3
+  (`gh issue transfer`); pull requests cannot move — phase 0 lands them.
+
+**1b. First PR in the new repo:**
 - `pyproject.toml`: `name = "mlx-loom"`, version restarts at `0.1.0`,
   description, authors, URLs → the new repo. Add the `mlx-loom` console
   script; keep `vllm-mlx` as an alias.
 - `release.yml` currently publishes to upstream's PyPI project `vllm-mlx`
   — disable the publish job (re-pointed in phase 5 if we publish).
-  Drop `auto-approve-fork-ci.yml` if it only served the fork relationship.
+  Drop `auto-approve-fork-ci.yml`.
 - `NOTICE` rewritten per the rule above; add `THIRD_PARTY_LICENSES`.
 - `README.md`: our section becomes the README; upstream's text below the
   `---` goes (full outsider rewrite is phase 5).
 - `CLAUDE.md`: conventions rewritten — no `patch:` stack, no rebase rules;
   normal branches + PRs, conventional prefixes. `PATCHES.md` is frozen as
-  the history of patches #1–#197 and renamed `docs/history/PATCHES.md`;
+  the history of patches #1–#197 and moved to `docs/history/PATCHES.md`;
   new work goes in `CHANGELOG.md`. `docs/fork/` keeps its path for now.
-- Local: `git remote set-url origin …/mlx-loom.git`, disable upstream push.
 
-**1c. One infra PR** (`personal-infratructure`): install URL, the
-`ai-stack-audit` skill (its compare-against-waybarrios steps go), the
-deployed-state table wording, doc links. **No route changes**: routes run
-`python -m vllm_mlx.cli` and the venv path stays `/Users/ai/vllm-mlx-env`.
+**1c. Cut-over** (one infra PR in `personal-infratructure`): the Studio
+installs from `…/mlx-loom.git`; the `ai-stack-audit` skill loses its
+compare-against-waybarrios steps; deployed-state table and doc links
+updated. **No route changes**: routes run `python -m vllm_mlx.cli` and the
+venv path stays `/Users/ai/vllm-mlx-env`. Until this PR lands the Studio
+keeps installing from the old repo, so the cut-over has a working fallback.
+
+**1d. Old repo, after the cut-over is proven:** a "development moved to
+mlx-loom" note at the top of its README, then archived (read-only,
+reversible). It remains the public record of the patch-stack era and the
+place to open a PR against waybarrios should we ever want to.
 
 The Python package name `vllm_mlx`, the `VLLM_MLX_*` environment variables
 (91, 37 of them set in the llama-swap config) and the `vllm_mlx_*` metric
@@ -170,6 +191,7 @@ Only after phase 2 is deployed and quiet. Each item is its own PR.
 | Decision | Default if nobody objects |
 |---|---|
 | Version after rename | restart at `0.1.0` |
+| New repo visibility | private until `v0.1.0`, then public |
 | Publish to PyPI | reserve the name with `0.1.0` in phase 5 |
 | Phase 3 cuts | as proposed in the table; MCP only after the check |
 | Metric rename (4.3) | skip unless it bothers us |
