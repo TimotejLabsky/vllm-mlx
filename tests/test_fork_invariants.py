@@ -5189,3 +5189,36 @@ def test_185_dflash_drafter_runs_the_block_driver_and_guards_finishing_rows():
     step = inspect.getsource(mllm_dspark.install_dspark_mllm)
     assert "any(t in batch_gen.stop_tokens for t in pending)" in step
     assert 'reason = "finishing_row"' in step
+
+
+def test_190_mllm_step_error_ends_every_stream_and_names_oom():
+    """The MLLM step-error handler must hand every request a terminal output
+    carrying #104's ``error_kind`` ("oom" for a Metal OOM), even on a full
+    queue, and count the recovery. A rebase that restores upstream's handler
+    (no kind, ``pass`` on QueueFull) turns every MLLM OOM into
+    ``generation_error`` and drops the counters from /v1/status."""
+    import asyncio
+
+    from vllm_mlx.mllm_scheduler import MLLMScheduler
+
+    sched = MLLMScheduler.__new__(MLLMScheduler)
+    sched.requests = {
+        "r": SimpleNamespace(
+            output_tokens=[],
+            output_text="",
+            num_prompt_tokens=1,
+            num_output_tokens=0,
+            mtp_drafts=0,
+            mtp_accepted=0,
+        )
+    }
+    sched.output_queues = {"r": asyncio.Queue(maxsize=1)}
+    sched.output_queues["r"].put_nowait(object())  # a full queue
+    sched.batch_generator = None
+    sched.abort_request = MagicMock(
+        side_effect=lambda rid: sched.requests.pop(rid, None)
+    )
+    sched._fail_requests_after_step_error(RuntimeError("Insufficient Memory"))
+    final = sched.output_queues["r"].get_nowait()
+    assert final.finished and final.error_kind == "oom"
+    assert (sched.generation_recoveries, sched.recovery_aborted_requests) == (1, 1)

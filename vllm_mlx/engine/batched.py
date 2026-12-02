@@ -1696,6 +1696,8 @@ class BatchedEngine(BaseEngine):
                 "requests",
                 "queue_cap",
                 "queue_rejections",
+                "generation_recoveries",  # (#190)
+                "recovery_aborted_requests",
                 "max_prompt_tokens",
                 "prompt_rejections",
                 "vision_encodes_deferred",

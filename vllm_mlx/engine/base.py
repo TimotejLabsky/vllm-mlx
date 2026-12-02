@@ -89,6 +89,13 @@ class GenerationAborted(RuntimeError):
         )
 
 
+def generation_error_kind(exc: BaseException) -> str:
+    """``error_kind`` of a fatal batch-step error (#104; #190 shares it with
+    the MLLM scheduler): ``"oom"`` for a Metal allocation failure, else
+    ``"generation_error"``."""
+    return "oom" if "Insufficient Memory" in str(exc) else "generation_error"
+
+
 def raise_if_generation_aborted(output: Any) -> None:
     """Turn a scheduler ``finish_reason="error"`` output into
     :class:`GenerationAborted`. ``prompt_too_long`` keeps its own typed 400

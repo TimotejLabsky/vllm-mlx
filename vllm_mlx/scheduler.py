@@ -3739,9 +3739,9 @@ class Scheduler:
                 # (#104) name the cause: the engine turns this output into a
                 # typed GenerationAborted (503 / error frame), and "oom" vs
                 # anything else is the first thing the client log needs.
-                error_kind = (
-                    "oom" if "Insufficient Memory" in str(e) else "generation_error"
-                )
+                from .engine.base import generation_error_kind
+
+                error_kind = generation_error_kind(e)  # (#190) shared w/ MLLM
                 self.generation_recoveries += 1
                 self.recovery_aborted_requests += len(aborted_ids)
                 for rid in aborted_ids:

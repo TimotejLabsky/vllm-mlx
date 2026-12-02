@@ -196,6 +196,12 @@ class MLLMScheduler:
         ...     print(output.new_text, end="")
     """
 
+    # (#190) #104's counters, as on the text scheduler: fatal step errors
+    # survived and the requests they failed. Class-level so a bare instance
+    # starts at 0; ``+=`` makes them per-instance.
+    generation_recoveries: int = 0
+    recovery_aborted_requests: int = 0
+
     def __init__(
         self,
         model: Any,
@@ -331,7 +337,9 @@ class MLLMScheduler:
 
             from .memory_cache import MemoryCacheConfig
 
-            # Default sampler (can be overridden per-request in future)
+            # Generator-level fallback only (#190 checked): every prefill
+            # path builds each request's own sampler from its params, so a
+            # batch never samples with this one.
             sampler = make_sampler(temp=0.7, top_p=0.9)
 
             # Configure KV prefix cache for text-only requests
@@ -1004,12 +1012,13 @@ class MLLMScheduler:
 
                 # Push to async queues
                 for req_output in outputs:
+                    if req_output.finished:
+                        self._deliver_terminal(req_output)  # (#190)
+                        continue
                     queue = self.output_queues.get(req_output.request_id)
                     if queue is not None:
                         try:
                             queue.put_nowait(req_output)
-                            if req_output.finished:
-                                queue.put_nowait(None)  # Signal end
                         except asyncio.QueueFull:
                             pass
 
@@ -1044,6 +1053,29 @@ class MLLMScheduler:
 
         return output
 
+    def _deliver_terminal(self, output: RequestOutput) -> None:
+        """Queue a request's finished output so its stream always ends (#190).
+
+        The text path's per-request collector can never refuse a put (it
+        merges). The MLLM output queues are unbounded (``asyncio.Queue()``,
+        pinned by a test), so ``QueueFull`` cannot fire today; if a queue is
+        ever bounded, the queued partial outputs are dropped to make room:
+        a truncated reply that ends beats a stream that never does.
+        """
+        queue = self.output_queues.get(output.request_id)
+        if queue is None:
+            return
+        try:
+            queue.put_nowait(output)
+        except asyncio.QueueFull:
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait(output)
+        try:
+            queue.put_nowait(None)  # end signal; the finished output suffices
+        except asyncio.QueueFull:
+            pass
+
     def _fail_requests_after_step_error(self, error: Exception) -> None:
         """Terminate every request that may share a partially mutated batch.
 
@@ -1051,32 +1083,38 @@ class MLLMScheduler:
         raises. Retrying that batch is unsafe and previously produced an
         infinite exception loop while streaming clients received heartbeats.
         """
+        from .engine.base import generation_error_kind
+
         request_ids = list(self.requests)
+        # (#190) the text path's #104 classification and counters: "oom" vs
+        # "generation_error" reaches the client's 503 and /v1/status.
+        error_kind = generation_error_kind(error)
+        self.generation_recoveries += 1
+        self.recovery_aborted_requests += len(request_ids)
         logger.error(
-            "Failing %d MLLM requests after an unrecoverable scheduler step: %s",
+            "Failing %d MLLM requests after an unrecoverable scheduler step "
+            "(%s): %s",
             len(request_ids),
+            error_kind,
             error,
         )
         for request_id in request_ids:
             request = self.requests.get(request_id)
-            queue = self.output_queues.get(request_id)
-            if request is not None and queue is not None:
-                try:
-                    queue.put_nowait(
-                        RequestOutput(
-                            request_id=request_id,
-                            output_token_ids=list(request.output_tokens),
-                            output_text=request.output_text,
-                            finished=True,
-                            finish_reason="error",
-                            prompt_tokens=request.num_prompt_tokens,
-                            completion_tokens=request.num_output_tokens,
-                            mtp_drafts=request.mtp_drafts,
-                            mtp_accepted=request.mtp_accepted,
-                        )
+            if request is not None:
+                self._deliver_terminal(
+                    RequestOutput(
+                        request_id=request_id,
+                        output_token_ids=list(request.output_tokens),
+                        output_text=request.output_text,
+                        finished=True,
+                        finish_reason="error",
+                        error_kind=error_kind,
+                        prompt_tokens=request.num_prompt_tokens,
+                        completion_tokens=request.num_output_tokens,
+                        mtp_drafts=request.mtp_drafts,
+                        mtp_accepted=request.mtp_accepted,
                     )
-                except asyncio.QueueFull:
-                    pass
+                )
             self.abort_request(request_id)
 
         # abort_request defers batch mutation for thread safety. This handler
@@ -1486,6 +1524,8 @@ class MLLMScheduler:
             # steps_executed is upstream's (#749), above.
             "queue_cap": self.queue_cap,
             "queue_rejections": self.queue_rejections,
+            "generation_recoveries": self.generation_recoveries,  # (#190)
+            "recovery_aborted_requests": self.recovery_aborted_requests,
             "max_prompt_tokens": self.max_prompt_tokens,
             "prompt_rejections": self.prompt_rejections,
         }
