@@ -9,6 +9,8 @@ Handles translation of:
 """
 
 import json
+import logging
+import re
 import uuid
 
 from .anthropic_models import (
@@ -49,6 +51,24 @@ _MESSAGE_BLOCK_TYPES = frozenset(
 )
 _TOOL_RESULT_BLOCK_TYPES = frozenset({"text", "image", "document"})
 _SYSTEM_BLOCK_TYPES = frozenset({"text"})
+
+logger = logging.getLogger(__name__)
+
+# Fork #188: tool_result media must never end a session. These strings are
+# part of the prompt on every later turn: keep them byte-stable (cache keys).
+TOOL_RESULT_IMAGE_PLACEHOLDER = "[image omitted: this model route has no vision]"
+_TOOL_RESULT_IMAGE_LABEL = "[Image from tool result {}]"
+_TOOL_RESULT_IMAGE_LABEL_RE = re.compile(r"\[Image from tool result ([^\]]*)\]")
+
+
+def _document_placeholder(source: dict | None) -> str:
+    source = source or {}
+    src_type = source.get("type")
+    if src_type == "base64":
+        kind = source.get("media_type") or "application/octet-stream"
+    else:
+        kind = source.get("media_type") or f"source type {src_type}"
+    return f"[document omitted: {kind} not supported]"
 
 
 def _merge_system_messages(messages: list[Message]) -> list[Message]:
@@ -317,6 +337,61 @@ def _document_block_to_text(source: dict | None, title: str | None) -> str:
     )
 
 
+def _tool_result_image_ids(msg: Message) -> list[str] | None:
+    """Tool ids, one per image, if ``msg`` is the adapter's tool-result image
+    message (label + images, repeated); ``None`` for any other message."""
+    if msg.role != "user" or not isinstance(msg.content, list) or not msg.content:
+        return None
+    ids: list[str] = []
+    current = None
+    for part in msg.content:
+        if hasattr(part, "model_dump"):
+            part = part.model_dump(exclude_none=True)
+        if not isinstance(part, dict):
+            return None
+        if part.get("type") == "text":
+            match = _TOOL_RESULT_IMAGE_LABEL_RE.fullmatch(part.get("text") or "")
+            if match is None:
+                return None
+            current = match.group(1)
+        elif part.get("type") == "image_url" and current is not None:
+            ids.append(current)
+        else:
+            return None
+    return ids or None
+
+
+def omit_tool_result_images(messages: list[Message]) -> list[Message]:
+    """Fork #188, text-only routes: tool-result images become a placeholder.
+
+    The adapter carries a tool_result image in a user message after the tool
+    messages (vision routes see it). A text route would answer that with the
+    #65 400 on every later turn of the session, so instead the image message
+    is dropped and each of its images appends
+    :data:`TOOL_RESULT_IMAGE_PLACEHOLDER` to its tool message. Top-level user
+    images are untouched (they keep the #65 400).
+    """
+    out: list[Message] = []
+    changed = False
+    for msg in messages:
+        ids = _tool_result_image_ids(msg)
+        if ids is None:
+            out.append(msg)
+            continue
+        changed = True
+        for tool_id in ids:
+            for index in range(len(out) - 1, -1, -1):
+                prior = out[index]
+                if prior.role == "tool" and (prior.tool_call_id or "") == tool_id:
+                    text = prior.content if isinstance(prior.content, str) else ""
+                    text = f"{text}\n" if text else ""
+                    out[index] = prior.model_copy(
+                        update={"content": text + TOOL_RESULT_IMAGE_PLACEHOLDER}
+                    )
+                    break
+    return out if changed else messages
+
+
 def _convert_message(msg: AnthropicMessage) -> list[Message]:
     """
     Convert an Anthropic message to one or more OpenAI messages.
@@ -407,11 +482,22 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
                     elif isinstance(item, str):
                         parts.append(item)
                     elif item_type == "document":
-                        parts.append(
-                            _document_block_to_text(
-                                item.get("source"), item.get("title")
+                        try:
+                            parts.append(
+                                _document_block_to_text(
+                                    item.get("source"), item.get("title")
+                                )
                             )
-                        )
+                        except ContentPartRejected as exc:
+                            if exc.code != "file_type_not_supported":
+                                raise
+                            # A non-text file (e.g. a PDF a tool read) would
+                            # 400 every later turn of the session: placeholder.
+                            parts.append(_document_placeholder(item.get("source")))
+                    elif item_type == "tool_reference":
+                        # Claude Code tool-search marker, no content for the
+                        # model; dropped as before #188.
+                        logger.debug("dropping tool_reference in tool_result")
                     elif item_type == "image":
                         # Fork #188: was dropped. A tool message is text-only
                         # in the chat templates, so the image travels in a user
@@ -424,7 +510,7 @@ def _convert_message(msg: AnthropicMessage) -> list[Message]:
                             _TOOL_RESULT_BLOCK_TYPES,
                         )
                 if images_here:
-                    label = f"[Image from tool result {block.tool_use_id or ''}]"
+                    label = _TOOL_RESULT_IMAGE_LABEL.format(block.tool_use_id or "")
                     tool_result_images.append({"type": "text", "text": label})
                     tool_result_images.extend(images_here)
                 result_content = "\n".join(parts)

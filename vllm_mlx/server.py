@@ -65,7 +65,7 @@ from starlette.routing import Match
 
 # Import from new modular API
 # Re-export for backwards compatibility with tests
-from .api.anthropic_adapter import anthropic_to_openai
+from .api.anthropic_adapter import anthropic_to_openai, omit_tool_result_images
 from .api.anthropic_models import (
     AnthropicRequest,
     AnthropicResponse,
@@ -1162,6 +1162,10 @@ def _prepare_anthropic_invocation(
     effective_max_tokens: int,
 ) -> PreparedChatInvocation:
     """Precompute messages, kwargs, and decoding constraints for Anthropic API."""
+    if not engine_serves_media(engine):
+        # Fork #188: a tool_result image on a text route is a placeholder, not
+        # the #65 400 that would end the session (top-level images still 400).
+        openai_request.messages = omit_tool_result_images(openai_request.messages)
     messages, _, _, _, has_media = _prepare_chat_messages(
         engine, openai_request.messages
     )

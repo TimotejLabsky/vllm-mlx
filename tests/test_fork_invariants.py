@@ -5220,6 +5220,17 @@ def test_188_unknown_content_parts_are_rejected_on_every_surface():
     assert "_MESSAGE_BLOCK_TYPES" in inspect.getsource(
         anthropic_adapter._convert_message
     )
+    # A tool_result image on a text route is a byte-stable placeholder, never
+    # the #65 400 that would end the session; vision routes keep the image.
+    assert (
+        anthropic_adapter.TOOL_RESULT_IMAGE_PLACEHOLDER
+        == "[image omitted: this model route has no vision]"
+    )
+    anth_prep = inspect.getsource(server._prepare_anthropic_invocation)
+    assert anth_prep.index("omit_tool_result_images(") < anth_prep.index(
+        "_prepare_chat_messages("
+    )
+    assert "if not engine_serves_media(engine):" in anth_prep
 
 
 def test_189_text_files_wrap_deterministically_and_non_text_is_refused():

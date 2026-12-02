@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fork #188: an unsupported content part is a 400 that names it, never a skip."""
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -406,7 +408,7 @@ def test_anthropic_tool_result_image_travels_in_a_following_user_message():
 
 
 def test_anthropic_tool_result_unknown_item_rejected():
-    with pytest.raises(ContentPartRejected, match="tool_reference"):
+    with pytest.raises(ContentPartRejected, match="search_result"):
         _anthropic(
             [
                 {
@@ -415,12 +417,160 @@ def test_anthropic_tool_result_unknown_item_rejected():
                         {
                             "type": "tool_result",
                             "tool_use_id": "t1",
-                            "content": [{"type": "tool_reference", "tool_name": "x"}],
+                            "content": [{"type": "search_result", "title": "x"}],
                         }
                     ],
                 }
             ]
         )
+
+
+def test_anthropic_tool_reference_is_dropped_not_rejected():
+    result = _anthropic(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            {"type": "text", "text": "found"},
+                            {"type": "tool_reference", "tool_name": "x"},
+                        ],
+                    }
+                ],
+            }
+        ]
+    )
+    assert [(m.role, m.content) for m in result.messages] == [("tool", "found")]
+
+
+def test_anthropic_non_text_document_in_tool_result_is_a_placeholder():
+    result = _anthropic(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            {
+                                "type": "document",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "application/pdf",
+                                    "data": "JVBERi0xLjQ=",
+                                },
+                            },
+                            {"type": "document", "source": {"type": "url"}},
+                        ],
+                    }
+                ],
+            }
+        ]
+    )
+    assert result.messages[-1].content == (
+        "[document omitted: application/pdf not supported]\n"
+        "[document omitted: source type url not supported]"
+    )
+
+
+def test_anthropic_top_level_pdf_document_still_rejected():
+    with pytest.raises(ContentPartRejected, match="PDF support is pending"):
+        _anthropic(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "JVBERi0xLjQ=",
+                            },
+                        }
+                    ],
+                }
+            ]
+        )
+
+
+def _tool_result_image_request(stream=False, top_level_image=False):
+    image = {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "iVBORw0KGgo=",
+        },
+    }
+    user = [
+        {
+            "type": "tool_result",
+            "tool_use_id": "t1",
+            "content": [{"type": "text", "text": "a picture"}, image],
+        }
+    ]
+    if top_level_image:
+        user.append(image)
+    return {
+        "model": "test-model",
+        "max_tokens": 4,
+        "stream": stream,
+        "messages": [
+            {"role": "user", "content": "read it"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "read", "input": {}}
+                ],
+            },
+            {"role": "user", "content": user},
+        ],
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_text_route_tool_result_image_is_a_placeholder(client_and_engine, stream):
+    client, engine = client_and_engine
+    resp = client.post("/v1/messages", json=_tool_result_image_request(stream))
+    assert resp.status_code == 200, resp.text
+    messages, kwargs = engine.calls[0]
+    assert not kwargs.get("images")
+    contents = [m["content"] for m in messages]
+    assert "a picture\n[image omitted: this model route has no vision]" in contents[-1]
+    assert not any("Image from tool result" in str(c) for c in contents)
+
+
+def test_text_route_top_level_image_still_400(client_and_engine):
+    client, engine = client_and_engine
+    resp = client.post(
+        "/v1/messages", json=_tool_result_image_request(top_level_image=True)
+    )
+    assert resp.status_code == 400, resp.text
+    assert "media_not_supported" in resp.text
+    assert engine.calls == []
+
+
+def test_vision_route_keeps_the_tool_result_image():
+    from vllm_mlx.api.anthropic_models import AnthropicRequest as _Req
+
+    class _Mllm(_RecordingEngine):
+        is_mllm = True
+
+    body = _tool_result_image_request()
+    body.pop("stream")
+    openai_request = anthropic_to_openai(_Req(**body))
+    prepared = server._prepare_anthropic_invocation(
+        _Mllm(), openai_request, effective_max_tokens=4
+    )
+    last = prepared.messages[-1]
+    assert last["role"] == "user"
+    assert [p["type"] for p in last["content"]] == ["text", "image_url"]
+    assert "omitted" not in json.dumps(prepared.messages)
 
 
 def test_anthropic_text_only_request_unchanged():
