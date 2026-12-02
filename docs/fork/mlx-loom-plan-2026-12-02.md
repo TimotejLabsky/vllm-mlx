@@ -37,22 +37,26 @@ everything below it is the reasoning and the detail of each phase.
 
 ## Design principles — simple, and extendable where it will matter
 
-- **One engine, but the seam stays.** Only BatchedEngine remains, yet the
-  server keeps talking to it through the `BaseEngine` interface
-  (`engine/base.py`) and nothing else. A future backend — a clustered or
-  remote-worker engine — is a second implementation of that interface, not a
-  branch inside BatchedEngine. Phase 2 deletes SimpleEngine; it does not
-  delete the interface.
-- **Three seams to keep narrow**, because clustering experiments would cut
-  along them: where the weights live (model loading), where a forward step
-  runs (the scheduler's step), where KV state lives (the cache stores).
-  Code that reaches around them (the server touching scheduler internals,
-  cache code assuming one process) is a bug to fix when we pass by, not a
-  framework to build now.
+- **One engine, period.** Only BatchedEngine remains. The server talks to it
+  through the small `BaseEngine` interface (`engine/base.py`), which stays
+  because it keeps the server and the engine apart — not because a second
+  engine is planned.
+- **Clustering extends BatchedEngine from underneath.** Splitting a model's
+  layers across machines changes where a forward step runs, not how
+  requests are scheduled, batched, admitted or cached. So it is a
+  distributed *model* behind the same engine: the scheduler still calls
+  "run one step". Two places must stay clean for that to be possible: the
+  scheduler's step (no code reaching into model internals around it) and
+  the cache stores (KV state is per layer, so each machine would hold the
+  cache for its own layers).
 - **Delete before abstracting.** No plugin system, registry or config layer
-  is added "for later". Clustering gets its seam when an experiment asks
-  for it (standing verdict: no speed win on this hardware; capacity is the
-  open question).
+  is added "for later". Clustering gets built when an experiment asks for
+  it (standing verdict: no speed win on this hardware; capacity is the open
+  question).
+- **Caching is layered and readable.** Four layers, one job each — keys and
+  checkpoint policy (what is cached, under which key); RAM store (budget,
+  eviction); SSD store (spill, reload, garbage collection); engine glue
+  (the few calls the scheduler makes). See phase 4.
 - **Fewer modes.** The default is what production runs. A flag exists only
   if a route sets it; a flag nothing sets goes in phase 3.
 - **Configuration in one typed place** (the settings object started in
@@ -193,9 +197,18 @@ Only after phase 2 is deployed and quiet. Each item is its own PR.
    alert rules and exporter in one coordinated deploy (validate rules with
    promtool in the prometheus pod first). Lowest value, highest blast
    radius — last, or never.
-4. **Split `server.py` (9.2K) and `scheduler.py` (4.3K)** along our own
+4. **One cache package.** Today: 14 cache modules, 14.2K lines, grown patch
+   by patch (`batched_system_kv.py` 3.4K, `memory_cache.py` 2.3K,
+   `ssd_cache.py` 1.6K, `system_kv.py` 1.5K, `system_kv_ssd.py` 1.3K, the
+   legacy prefix/paged caches, the multimodal caches, helpers). Phases 2–3
+   remove ~3.5K of it as dead code. The rest moves into `cache/` along the
+   four layers above, behaviour-preserving, one layer per PR, each proven
+   by the existing cache tests plus the real-server cache e2e scripts
+   (warm hit, restart reload, eviction under budget). One document,
+   `docs/caching.md`, replaces the per-patch design notes as the way in.
+5. **Split `server.py` (9.2K) and `scheduler.py` (4.3K)** along our own
    seams: routes, request shaping, admission, relief, streaming.
-5. **One-time whole-repo format** (black + ruff) with
+6. **One-time whole-repo format** (black + ruff) with
    `.git-blame-ignore-revs`. With no rebases there is no conflict surface to
    protect, so `black_changed_lines.py` can retire.
 
