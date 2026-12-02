@@ -35,6 +35,31 @@ everything below it is the reasoning and the detail of each phase.
   `vllm_mlx/` are ours (29.2K vs 71.4K inherited). The inherited 71% is
   mostly code we have already modified or will delete in phase 2.
 
+## Design principles — simple, and extendable where it will matter
+
+- **One engine, but the seam stays.** Only BatchedEngine remains, yet the
+  server keeps talking to it through the `BaseEngine` interface
+  (`engine/base.py`) and nothing else. A future backend — a clustered or
+  remote-worker engine — is a second implementation of that interface, not a
+  branch inside BatchedEngine. Phase 2 deletes SimpleEngine; it does not
+  delete the interface.
+- **Three seams to keep narrow**, because clustering experiments would cut
+  along them: where the weights live (model loading), where a forward step
+  runs (the scheduler's step), where KV state lives (the cache stores).
+  Code that reaches around them (the server touching scheduler internals,
+  cache code assuming one process) is a bug to fix when we pass by, not a
+  framework to build now.
+- **Delete before abstracting.** No plugin system, registry or config layer
+  is added "for later". Clustering gets its seam when an experiment asks
+  for it (standing verdict: no speed win on this hardware; capacity is the
+  open question).
+- **Fewer modes.** The default is what production runs. A flag exists only
+  if a route sets it; a flag nothing sets goes in phase 3.
+- **Configuration in one typed place** (the settings object started in
+  #197), not environment reads scattered through the engine.
+- **Small modules with one job.** Phase 4 splits the two giants
+  (`server.py`, `scheduler.py`) along these lines.
+
 ## Standing rules (apply from phase 1 on)
 
 - **License:** Apache-2.0, unchanged. Upstream-derived files keep their
