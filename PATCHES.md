@@ -5091,3 +5091,22 @@ Measured on the Studio in a standalone `generate_step` loop (not the server): Qw
 - Speed (server log, same requests): JSON non-stream to completion **21.5 → 41.7 tok/s (1.94x)**, 2 concurrent 1.74x / 1.40x, tool call 1.16x, JSON stream 1.24x, code 1.11x, sampled code 0.98x, **prose 0.83x**. Ledger entry 2026-12-01/02.
 - **Incident while testing:** a first spare-port run gated only at start; the live 27B loaded mid-run and Metal OOM aborted 7 of its streams. The e2e now carries a whole-run watchdog (live heavy route loading, sustained critical pressure, swap growth), and the passing run used the freeze.
 - **Not run:** a real opencode session with the drafter on, and depth (~80K context).
+
+## 196. `refactor: dead-code` — batched MLLM routes stop allocating an unused prefix-cache manager; SimpleEngine-only code frozen, not deleted
+
+**Files:** `vllm_mlx/engine/batched.py` (one line), `vllm_mlx/system_kv.py` and `vllm_mlx/system_kv_ssd.py` (docstrings only), `CLAUDE.md` (freeze policy).
+
+**Why:** issue #165 listed fork-owned code that production never reaches (every text route is BatchedEngine + batched system-KV; vision runs the batched MLLM path or `--vision-unified`). Each claim was checked against the code before acting:
+
+| Item | Verdict | Evidence |
+|---|---|---|
+| `MLXMultimodalLM._cache_manager` allocated in `BatchedEngine._prepare_mllm_model` | **Removed** (`enable_cache=False`) | The engine uses the wrapper only for `.load()`, `.model`, `.processor` and `._draft_model`; every `_cache_manager` user is a `MLXMultimodalLM.chat/stream_chat/generate` method, which only SimpleEngine calls. The batched MLLM prefix cache is `MLLMBatchGenerator.prefix_cache` (a `MemoryAwarePrefixCache`, #142/#184), not this one. SimpleEngine's MLLM wrapper keeps the default (`True`). |
+| `SystemKVManager` (`system_kv.py`, ~750 lines) | **Kept, frozen** | Only `engine/simple.py` uses it, through ~128 references. Upstream's `simple.py` has its own system-KV cache, which the fork replaced (`simple.py` diff vs upstream: +1499/-1407). Removing the manager means either restoring upstream's cache or ripping system-KV out of SimpleEngine: a rewrite of an upstream-owned file, not a seam. SimpleEngine (no `--continuous-batching`) stays a supported CLI mode. The module docstring now says which helpers are shared and live (checkpoint capture/apply/thin, byte accounting, `CacheTimingRecorder`, `TEMPLATE_MARKERS`) and that the manager is frozen. |
+| `request.py` imports `BlockTable` for a type hint | **Already done** | It is under `if TYPE_CHECKING:` (upstream's own code). No change. |
+| `system_kv_ssd.py` docstring "SimpleEngine-only" | **Fixed** | Its production consumer is `batched_system_kv.py` (#38); SimpleEngine is the frozen second consumer. |
+| `_SystemKVIndex.lookup_shared_prefix` "copy" of `SSDIndex.lookup_shared_prefix` | **Kept** | Not a copy: it is #130's C-speed divergence point (numpy instead of `os.path.commonprefix` on raw blobs, decodes only returned rows). Folding it into `ssd_cache.py` would edit an upstream-owned file to change upstream's behaviour; offer it upstream instead. |
+| Byte accounting three ways (`memory_cache.estimate_kv_cache_memory`, `system_kv.entry_bytes/ckpt_bytes`, `system_kv_ssd._snapshot_nbytes`) | **Wave 2** | Not trivially the same function (different input shapes: cache objects, snapshot states, flattened checkpoint lists), and `memory_cache.py` is upstream-owned and being edited in parallel. |
+
+**Freeze policy** (now in CLAUDE.md Conventions): `engine/simple.py`, `prefix_cache.py`, `paged_cache.py`, `SSDCacheTier` and the SimpleEngine `SystemKVManager` are off every production route. Don't delete the upstream-owned ones (a modify/delete conflict every rebase) and stop porting fork fixes into any of them; a fix lands on the batched path only unless a SimpleEngine user reports the bug.
+
+**Verification:** full mocked suite green, `tests/test_fork_invariants.py` green, changed-lines black clean. No real-server check: the only behaviour change is one empty manager (an `OrderedDict` + stats) not being created on batched MLLM routes.

@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SSD persistence for the SimpleEngine system-KV snapshot (fork patch #16).
+"""SSD persistence for the system-KV prefix cache (fork patch #16).
 
-The SimpleEngine system-prefix KV cache (patches #4/#6/#9/#12/#13) lives
-entirely in the serving process. Whenever vllm-mlx exits — TTL eviction,
-llama-swap model swap, manual restart, OOM — every snapshot is lost and the
-next request pays a full cold prefill (~25 s on a 4 K-token dense prompt,
-~70 s on a 13 K-token MoE workload). This module persists snapshots to NVMe
+Production consumer: the batched cache in ``batched_system_kv.py`` (patch
+#38; every text route, ``batched-<tokenizer>`` directory). The original
+consumer, SimpleEngine's ``SystemKVManager`` (``system_kv.py``, patches
+#4/#6/#9/#12/#13), still uses it on the non-batched CLI mode; it is frozen
+(#196). Either cache lives entirely in the serving process. Whenever
+vllm-mlx exits — TTL eviction, llama-swap model swap, manual restart, OOM —
+every snapshot is lost and the next request pays a full cold prefill (~25 s
+on a 4 K-token dense prompt, ~70 s on a 13 K-token MoE workload). This module persists snapshots to NVMe
 so the next process can promote a stored prefix (~100 ms–1.5 s disk read)
 instead of recomputing it. ~100×–300× speedup vs cold prefill.
 
@@ -20,7 +23,7 @@ dtype exactly with zero bookkeeping, so this store uses it for the snapshot
 data while reusing the tested ``SSDIndex`` (SQLite, prefix-searchable) for
 metadata.
 
-Snapshot shape (matches ``SimpleEngine._system_kv_snapshot``):
+Snapshot shape (one per stored prefix, either engine):
 ``list[ tuple(keys, values) | list[mx.array] ]`` — a 2-tuple per ``KVCache``
 layer (``c.state``), a list per ``ArraysCache`` layer.
 
@@ -267,7 +270,7 @@ class SystemKVSSDConfig:
     # hours (2026-09-17: 4 writes vs 30 drops in 3 h, ~12 GB pinned). After a
     # queued spill has waited this long the writer may go ahead while busy,
     # provided ``can_write_busy`` agrees (the caller's "not under memory
-    # pressure" check). 0 = never write while busy (the SimpleEngine default).
+    # pressure" check). 0 = never write while busy (SimpleEngine; batched sets it).
     busy_write_after_s: float = 0.0
     # (#140) Spilled checkpoints closer than this to the previous kept one
     # are left out (see prune_spill_ladder). 0 keeps the whole ladder.
@@ -515,7 +518,7 @@ def _spill_done(on_done) -> None:
 
 
 class SystemKVSSDStore:
-    """NVMe-backed persistence for SimpleEngine system-KV snapshots."""
+    """NVMe-backed persistence for system-KV snapshots (batched + SimpleEngine)."""
 
     def __init__(
         self,

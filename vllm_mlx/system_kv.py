@@ -7,6 +7,13 @@ extracted out of ``vllm_mlx/engine/simple.py`` to minimize that file's diff
 vs upstream (upstream churns ``simple.py`` constantly; this state machine is
 pure fork code).
 
+FROZEN (#196): ``SystemKVManager`` serves only SimpleEngine (CLI without
+``--continuous-batching``); production runs ``batched_system_kv.py``. Keep it
+working, but do not port new cache features into it. The module-level helpers
+above the class (classify/capture/apply/thin checkpoints, byte
+accounting, ``CacheTimingRecorder``, ``TEMPLATE_MARKERS``) are shared with
+the batched and MLLM caches and are live.
+
 ``SystemKVManager`` owns:
 
 - The "active" slot (snapshot / hash / token_count / token_ids — the legacy

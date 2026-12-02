@@ -471,6 +471,7 @@ class BatchedEngine(BaseEngine):
             self._mllm_instance = MLXMultimodalLM(
                 self._model_path,
                 trust_remote_code=self._trust_remote_code,
+                enable_cache=False,  # only .load() is used here (#196)
                 max_kv_size=max_kv_size,
                 draft_model=self._mllm_draft_model,
                 draft_kind=self._mllm_draft_kind,

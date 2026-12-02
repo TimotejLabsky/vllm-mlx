@@ -92,3 +92,7 @@ feature branch — read this before changing anything.
   `fix/batched-per-request-sampling`, `feat/batched-system-kv`).
 - Touch upstream-owned files (README.md, docs/ outside `docs/fork/`) as little
   as possible — every line is future rebase conflict surface.
+- **Frozen dead paths (#196):** `engine/simple.py`, `prefix_cache.py`,
+  `paged_cache.py`, `SSDCacheTier` and SimpleEngine's `SystemKVManager` are
+  off every prod route. Don't delete the upstream-owned ones (modify/delete
+  conflict every rebase) and stop porting fork fixes into any of them.
