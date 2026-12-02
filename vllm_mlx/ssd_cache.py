@@ -61,6 +61,13 @@ class SSDCacheConfig:
     dir_permissions: int = 0o700
     spill_queue_size: int = 64
     retention_seconds: int | None = None
+    # (#193) Write every layer as its class path + legacy state/meta
+    # (``ForkLegacySerializer``) and keep an entry's array auxiliary (the
+    # exact-hit ``last_logits``). The MLLM tier sets it: mlx-vlm caches
+    # (Inkling's ``CacheList(AttentionSinkKVCache, ArraysCache)``, rotating
+    # windows) do not survive the KVCache/ArraysCache serializers. The text
+    # tier keeps the old serializers and its on-disk format.
+    class_preserving: bool = False
 
     def __post_init__(self) -> None:
         if self.max_size_gb <= 0:
@@ -869,6 +876,137 @@ class CacheListSerializer(LayerSerializer):
         return {"cachelist_subs": subs}
 
 
+def _encode_state_np(obj: Any, tensors: dict, path: str, cast_hint: str | None) -> Any:
+    """(#193) Producer-thread: a legacy cache state as a JSON skeleton plus
+    numpy arrays (copies, so the writer thread never touches MLX). Size-0
+    arrays cannot go through safetensors: their shape and dtype ride in
+    the skeleton."""
+    import mlx.core as mx
+
+    if isinstance(obj, mx.array):
+        np_arr, orig = _mx_to_numpy_safe(obj)
+        if orig is None and cast_hint and np_arr.dtype == np.float16:
+            orig = cast_hint  # the quantized-spill bf16 -> fp16 sentinel
+        if np_arr.size == 0:
+            spec: dict[str, Any] = {"e": [list(np_arr.shape), str(np_arr.dtype)]}
+        else:
+            tensors[path] = np_arr
+            spec = {"a": path}
+        if orig is not None:
+            spec["dt"] = orig
+        return spec
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, tuple):
+        return {
+            "t": [
+                _encode_state_np(x, tensors, f"{path}.{i}", cast_hint)
+                for i, x in enumerate(obj)
+            ]
+        }
+    if isinstance(obj, list):
+        return [
+            _encode_state_np(x, tensors, f"{path}.{i}", cast_hint)
+            for i, x in enumerate(obj)
+        ]
+    raise ValueError(f"cache state is not serializable at {path}: {type(obj).__name__}")
+
+
+def _mx_dtype(name: str):
+    import mlx.core as mx
+
+    return mx.bool_ if name == "bool" else getattr(mx, name)
+
+
+def _decode_state_mx(spec: Any, tensors: dict) -> Any:
+    """(#193) MLX-thread inverse of :func:`_encode_state_np`. Pops each
+    numpy array as it is copied into MLX, so the host copy of an entry is
+    released array by array instead of after the whole rebuild."""
+    import mlx.core as mx
+
+    if isinstance(spec, list):
+        return [_decode_state_mx(x, tensors) for x in spec]
+    if isinstance(spec, dict):
+        if "t" in spec:
+            return tuple(_decode_state_mx(x, tensors) for x in spec["t"])
+        if "a" in spec:
+            arr = mx.array(tensors.pop(spec["a"]))
+        else:
+            shape, dtype = spec["e"]
+            arr = mx.zeros(shape, dtype=_mx_dtype(dtype))
+        if "dt" in spec:
+            arr = arr.astype(_mx_dtype(spec["dt"]))
+        return arr
+    return spec
+
+
+class ForkLegacySerializer(LayerSerializer):
+    """(#193) Any cache class, written the way #184 persists mlx-vlm caches:
+    the class by import path plus its LEGACY state and meta
+    (``cache_state_compat``), rebuilt with ``from_legacy_state``. Used by
+    class-preserving tiers (the MLLM path) for every layer: a rotating or
+    attention-sink window, an mlx-vlm ``CacheList`` of KV + recurrent
+    children, comes back as the class that was spilled, meta included."""
+
+    def snapshot_layer(self, layer: Any) -> dict[str, Any]:
+        from .cache_state_compat import legacy_meta_state, legacy_state
+        from .prompt_cache_io import _class_path, _resolve_class
+
+        cls_path = _class_path(type(layer))
+        _resolve_class(cls_path)  # refuse here what could never load back
+        cast_hint = getattr(layer, "_ssd_keys_original_dtype", None)
+        tensors: dict[str, np.ndarray] = {}
+        state = _encode_state_np(legacy_state(layer), tensors, "s", cast_hint)
+        meta = _encode_state_np(legacy_meta_state(layer, ""), tensors, "m", cast_hint)
+        return {"cls": cls_path, "state": state, "meta": meta, "tensors": tensors}
+
+    def serialize_layer(
+        self, snapshot: dict[str, Any], layer_idx: int, file_path: str
+    ) -> dict[str, Any]:
+        from safetensors.numpy import save_file
+
+        tensors = snapshot["tensors"] or {
+            "__placeholder__": np.zeros((1,), dtype=np.uint8)
+        }
+        save_file(tensors, file_path)
+        return {
+            "layer_type": "ForkLegacy",
+            "layer_idx": layer_idx,
+            "cls": snapshot["cls"],
+            "state": snapshot["state"],
+            "meta": snapshot["meta"],
+        }
+
+    def deserialize_layer(self, file_path: str, metadata: dict[str, Any]) -> dict:
+        from safetensors.numpy import load_file
+
+        return {
+            "fork_legacy": True,
+            "cls": metadata["cls"],
+            "state": metadata["state"],
+            "meta": metadata["meta"],
+            "tensors": load_file(file_path),
+        }
+
+
+def rebuild_fork_legacy_layers(layer_dicts: list[dict]) -> list[Any]:
+    """(#193) MLX-thread: the cache objects of an entry read by a
+    class-preserving tier. Raises on anything it cannot rebuild exactly."""
+    from .cache_state_compat import from_legacy_state
+    from .prompt_cache_io import _resolve_class
+
+    cache = []
+    for ld in layer_dicts:
+        if not ld.get("fork_legacy"):
+            raise ValueError(f"not a class-preserving layer: {sorted(ld)}")
+        cls = _resolve_class(ld["cls"])
+        tensors = ld["tensors"]
+        state = _decode_state_mx(ld["state"], tensors)
+        meta = _decode_state_mx(ld["meta"], tensors)
+        cache.append(from_legacy_state(cls, state, meta))
+    return cache
+
+
 def get_serializer_for_layer(layer: Any) -> LayerSerializer:
     """Return the appropriate serializer for a cache layer.
 
@@ -1022,9 +1160,9 @@ class SSDCacheTier:
             if item is None:  # Poison pill for shutdown
                 break
 
-            tokens_key, layer_snapshots, memory_bytes = item
+            tokens_key, layer_snapshots, memory_bytes, *aux = item
             try:
-                self._write_entry(tokens_key, layer_snapshots, memory_bytes)
+                self._write_entry(tokens_key, layer_snapshots, memory_bytes, *aux)
             except Exception:
                 logger.exception(
                     f"[ssd_cache] failed to write entry " f"({len(tokens_key)} tokens)"
@@ -1035,8 +1173,12 @@ class SSDCacheTier:
         tokens: tuple[int, ...],
         cache: list[Any],
         memory_bytes: int,
+        auxiliary: dict[str, Any] | None = None,
     ) -> bool:
         """Enqueue a cache entry for async spill to SSD.
+
+        ``auxiliary`` (#193, class-preserving tiers only): the entry's
+        mx-array side data, e.g. the exact-hit ``last_logits``.
 
         Must be called on the producer thread (the request handler that
         owns the layer's Stream(gpu, N)) — the snapshot below materializes
@@ -1144,12 +1286,21 @@ class SSDCacheTier:
                 len(tokens),
             )
 
+        aux_snapshot: dict[str, tuple[np.ndarray, str | None]] = {}
         try:
             layer_snapshots: list[tuple[LayerSerializer, dict[str, Any]]] = []
             for layer in cache:
-                serializer = get_serializer_for_layer(layer)
+                serializer = (
+                    ForkLegacySerializer()
+                    if self._config.class_preserving
+                    else get_serializer_for_layer(layer)
+                )
                 snapshot = serializer.snapshot_layer(layer)
                 layer_snapshots.append((serializer, snapshot))
+            if self._config.class_preserving and auxiliary:
+                for name, value in auxiliary.items():
+                    if isinstance(value, mx.array):
+                        aux_snapshot[name] = _mx_to_numpy_safe(value)
         except Exception:
             logger.exception(
                 "[ssd_cache] failed to snapshot layers for spill "
@@ -1161,7 +1312,10 @@ class SSDCacheTier:
             if not self._accepting_spills:
                 return False
             try:
-                self._spill_queue.put_nowait((tokens, layer_snapshots, memory_bytes))
+                item: tuple = (tokens, layer_snapshots, memory_bytes)
+                if aux_snapshot:
+                    item += (aux_snapshot,)
+                self._spill_queue.put_nowait(item)
                 return True
             except queue.Full:
                 logger.warning(
@@ -1175,6 +1329,7 @@ class SSDCacheTier:
         tokens_key: tuple[int, ...],
         layer_snapshots: list[tuple[LayerSerializer, dict[str, Any]]],
         memory_bytes: int,
+        aux_snapshot: dict[str, tuple[np.ndarray, str | None]] | None = None,
     ) -> None:
         """Atomically persist one entry (writer thread; numpy-only input)."""
         import shutil
@@ -1208,6 +1363,15 @@ class SSDCacheTier:
             "memory_bytes": memory_bytes,
             "num_tokens": len(tokens_key),
         }
+        if aux_snapshot:
+            # (#193) the entry's auxiliary arrays (exact-hit last_logits)
+            from safetensors.numpy import save_file
+
+            aux_path = os.path.join(tmp_dir, "aux.safetensors")
+            save_file({k: arr for k, (arr, _) in aux_snapshot.items()}, aux_path)
+            os.chmod(aux_path, self._config.file_permissions)
+            total_file_bytes += os.path.getsize(aux_path)
+            manifest["auxiliary"] = {k: dt for k, (_, dt) in aux_snapshot.items()}
         manifest_path = os.path.join(tmp_dir, "manifest.json")
         with open(manifest_path, "w") as f:
             json.dump(manifest, f)
@@ -1432,6 +1596,8 @@ class SSDCacheTier:
                     serializer = ArraysCacheSerializer()
                 elif layer_type == "CacheList":
                     serializer = CacheListSerializer()
+                elif layer_type == "ForkLegacy":
+                    serializer = ForkLegacySerializer()
                 else:
                     logger.warning(
                         f"[ssd_cache] unknown layer type {layer_type}, skipping"
@@ -1449,6 +1615,43 @@ class SSDCacheTier:
                 return None
 
         return cache_layers
+
+    @property
+    def class_preserving(self) -> bool:
+        return self._config.class_preserving
+
+    def read_entry_with_auxiliary(
+        self, tokens: tuple[int, ...], relative_path: str
+    ) -> tuple[list, dict[str, tuple[np.ndarray, str | None]]] | None:
+        """(#193) :meth:`_read_entry` plus the entry's auxiliary arrays.
+        Numpy only, so callers run it on a worker thread; ``None`` on a
+        missing or corrupt entry (quarantined, like ``_read_entry``)."""
+        t0 = time.time()
+        layers = self._read_entry(tokens, relative_path)
+        if layers is None:
+            return None
+        entry_dir = os.path.join(self._data_dir, relative_path)
+        aux: dict[str, tuple[np.ndarray, str | None]] = {}
+        try:
+            with open(os.path.join(entry_dir, "manifest.json")) as f:
+                aux_meta = json.load(f).get("auxiliary") or {}
+            if aux_meta:
+                from safetensors.numpy import load_file
+
+                arrays = load_file(os.path.join(entry_dir, "aux.safetensors"))
+                aux = {k: (arrays[k], dt) for k, dt in aux_meta.items()}
+        except Exception as e:
+            logger.warning(f"[ssd_cache] corrupt auxiliary in {relative_path}: {e}")
+            self._quarantine_entry(tokens, relative_path)
+            return None
+        read_bytes = 0
+        for name in os.listdir(entry_dir):
+            if name.endswith(".safetensors"):
+                read_bytes += os.path.getsize(os.path.join(entry_dir, name))
+        with self._lock:
+            self._stats.reload_latency_sum += time.time() - t0
+            self._stats.reload_bytes += read_bytes
+        return layers, aux
 
     def _quarantine_entry(self, tokens: tuple[int, ...], relative_path: str) -> None:
         """Move a corrupt entry to quarantine and remove from index."""

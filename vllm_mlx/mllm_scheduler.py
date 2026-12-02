@@ -47,6 +47,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _ssd_spillable_key(key: Tuple[int, ...]) -> bool:
+    """(#193) Only keys the read-back can ever look up go to the SSD tier:
+    text-only ones (a #142 media key carries negative fingerprint ids)."""
+    return min(key, default=0) >= 0
+
+
 @dataclass
 class MLLMSchedulerConfig:
     """Configuration for MLLM scheduler."""
@@ -392,15 +398,23 @@ class MLLMScheduler:
 
                 # Namespaced subdir (bumped with cache-format changes): entries
                 # written before the media-guard fix could carry image-aliased
-                # KV — they must never promote back after an upgrade.
+                # KV — they must never promote back after an upgrade. v3
+                # (#193): class-preserving layers + auxiliary; v2 entries were
+                # written by the KVCache serializers and were never read.
                 ssd_config = SSDCacheConfig(
-                    cache_dir=os.path.join(self.config.ssd_cache_dir, "mllm-v2"),
+                    cache_dir=os.path.join(self.config.ssd_cache_dir, "mllm-v3"),
                     max_size_gb=self.config.ssd_cache_max_gb,
+                    class_preserving=True,
                 )
                 self._ssd_tier = SSDCacheTier(ssd_config)
                 self._ssd_tier.start_writer()
                 self._ssd_tier.reconcile()
-                prefix_cache.set_ssd_tier(self._ssd_tier)
+                # (#193) Media-keyed entries (#142: negative fingerprint ids)
+                # are not spilled: their key is known only inside the step,
+                # after vision preprocessing, where no off-loop read can run.
+                prefix_cache.set_ssd_tier(
+                    self._ssd_tier, spill_filter=_ssd_spillable_key
+                )
                 logger.info(
                     "[mllm] SSD cache tier enabled on MLLM prefix cache: "
                     "dir=%s, max=%sGB",
@@ -1155,6 +1169,66 @@ class MLLMScheduler:
         task = self._processing_task
         return task is None or not task.done()
 
+    async def _promote_ssd_candidates(self, bg: Any) -> int:
+        """(#193) Promote SSD entries for queued, preprocessed text requests
+        whose RAM lookup would miss (or serve less), before the step that
+        fetches them. The disk read runs on a worker thread (numpy only);
+        the rebuild and publish run here, on the thread that owns the MLX
+        streams. Each request is considered once. Returns promotions."""
+        tier = self._ssd_tier
+        promoted = 0
+        loop = asyncio.get_running_loop()
+        for req in list(getattr(bg, "unprocessed_requests", ())):
+            if req.input_ids is None or getattr(req, "_ssd_checked", False):
+                continue
+            req._ssd_checked = True
+            try:
+                cand = bg.ssd_promotion_candidate(req)
+            except Exception:
+                logger.exception("[ssd_promote] candidate lookup failed")
+                continue
+            if cand is None:
+                continue
+            nbytes = cand["memory_bytes"]
+            if not bg.ssd_promotion_allowed(nbytes):
+                tier._stats.promotion_failures += 1
+                logger.info(
+                    "[ssd_promote] request=%s %.1fMB refused: memory pressure",
+                    req.request_id[:12],
+                    nbytes / 2**20,
+                )
+                continue
+            tic = time.perf_counter()
+            try:
+                read = await loop.run_in_executor(
+                    None,
+                    tier.read_entry_with_auxiliary,
+                    tuple(cand["matched_key"]),
+                    cand["file_path"],
+                )
+            except Exception:
+                logger.exception("[ssd_promote] disk read failed")
+                read = None
+            if read is None or self._ssd_tier is not tier:
+                tier._stats.promotion_failures += 1
+                continue
+            if not bg.promote_ssd_entry(req, cand, *read):
+                tier._stats.promotion_failures += 1
+                continue
+            tier._stats.ssd_hits += 1
+            tier._index.touch(tuple(cand["matched_key"]))
+            promoted += 1
+            logger.info(
+                "[ssd_promote] request=%s %s promote: %d/%d tokens, %.1fMB in %.2fs",
+                req.request_id[:12],
+                cand["match_type"],
+                len(cand["matched_key"]),
+                int(req.input_ids.size),
+                nbytes / 2**20,
+                time.perf_counter() - tic,
+            )
+        return promoted
+
     async def _process_loop(self) -> None:
         """Main async processing loop.
 
@@ -1217,6 +1291,10 @@ class MLLMScheduler:
                                     f"Early preprocessing failed for "
                                     f"{req.request_id}: {e}"
                                 )
+
+                # --- SSD read-back phase (#193) ---
+                if bg is not None and getattr(self, "_ssd_tier", None) is not None:
+                    await self._promote_ssd_candidates(bg)
 
                 # --- Step phase ---
                 if self.has_requests():

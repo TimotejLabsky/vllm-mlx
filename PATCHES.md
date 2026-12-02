@@ -5091,3 +5091,40 @@ Measured on the Studio in a standalone `generate_step` loop (not the server): Qw
 - Speed (server log, same requests): JSON non-stream to completion **21.5 → 41.7 tok/s (1.94x)**, 2 concurrent 1.74x / 1.40x, tool call 1.16x, JSON stream 1.24x, code 1.11x, sampled code 0.98x, **prose 0.83x**. Ledger entry 2026-12-01/02.
 - **Incident while testing:** a first spare-port run gated only at start; the live 27B loaded mid-run and Metal OOM aborted 7 of its streams. The e2e now carries a whole-run watchdog (live heavy route loading, sustained critical pressure, swap growth), and the passing run used the freeze.
 - **Not run:** a real opencode session with the drafter on, and depth (~80K context).
+
+## 193. `patch: mllm-ssd-readback` — the MLLM path's SSD tier is read back, and its entries keep their cache classes
+
+**Files:** `vllm_mlx/ssd_cache.py` (`SSDCacheConfig.class_preserving`, `ForkLegacySerializer`, `rebuild_fork_legacy_layers`, `read_entry_with_auxiliary`, `enqueue_spill(auxiliary=)`), `vllm_mlx/memory_cache.py` (`resident_match_length`, `promote_entry`, `set_ssd_tier(spill_filter=)`, `_evict_lru` spills the auxiliary), `vllm_mlx/mllm_batch_generator.py` (`ssd_promotion_candidate`, `ssd_promotion_allowed`, `promote_ssd_entry`), `vllm_mlx/mllm_scheduler.py` (tier wiring, `_promote_ssd_candidates`, the loop hook), `tests/test_mllm_ssd_readback.py` (new), `tests/test_mllm_ssd_spill.py`, `tests/test_fork_invariants.py`, `docs/fork/vision-caching.md`.
+
+**Why:** issue #162. With `--ssd-cache-dir`, the MLLM `MemoryAwarePrefixCache` spilled evictions to `SSDCacheTier`, but nothing on the MLLM path ever called `check_ssd` or read an entry back: every spill was a dead write. The issue's claim holds, and checking it turned up a second gap. The spill used the text tier's serializers, which dispatch on duck types. For Inkling 2's mlx-vlm `CacheList(AttentionSinkKVCache, ArraysCache)`, `CacheListSerializer` refuses the recurrent child at snapshot, so those entries were dropped with a logged exception and never reached disk. The text tier's reconstruction (`Scheduler._reconstruct_ssd_layers`) also always builds mlx-lm `KVCache`/`ArraysCache`, so a rotating or attention-sink window would have come back as a plain `KVCache` with stray attributes. No route sets the flag today, so nothing in production was affected.
+
+**What:**
+- **Format.** A tier built with `class_preserving=True` (only the MLLM tier) writes every layer through `ForkLegacySerializer`. This is #184's persisted format applied to the SSD tier: the class import path (restricted to `mlx_lm.` / `mlx_vlm.` / `vllm_mlx.`), the legacy state and the meta.
+  - The arrays are numpy copies taken on the producer thread, so the writer thread stays MLX-free.
+  - Size-0 arrays ride in the JSON skeleton, and bf16 is upcast with its dtype recorded.
+  - An entry's mx-array auxiliary goes into `aux.safetensors`. That is the exact-hit `last_logits`, without which a hybrid's exact re-send cannot be served (the #184 lesson).
+  - Rebuilding uses `from_legacy_state`.
+  - The namespace moves to `mllm-v3`; `mllm-v2` entries were never readable.
+  - The text tier's serializers and on-disk format are unchanged (pinned by a test).
+- **Read path.** A new phase in `MLLMScheduler._process_loop` runs after the off-loop text preprocessing and before `step()`. For each queued, preprocessed text request (each request is considered once):
+  1. `ssd_promotion_candidate` checks SQLite and the resident key index only. It asks for the exact full key first, then the longest stored prefix of the lookup key (the think suffix is stripped, as in `_prefix_cache_lookup`). The candidate must serve more tokens than RAM already would (`resident_match_length`, read-only), meet `min_prefix_tokens`, and fit the cache budget.
+  2. `ssd_promotion_allowed` refuses the promotion while the #48 watermark is breached, or when active memory plus twice the entry size (host copy, then the MLX copy) would pass the watermark threshold. With no watermark armed, the limit is the device's recommended working set.
+  3. The disk read runs in the default executor and is numpy-only.
+  4. Back on the loop thread, which owns the MLX streams, the layers are rebuilt and published through `promote_entry`. It skips `store()`'s detach copy because the arrays are freshly built and owned by nothing else; with KV quantization on it goes through `prepare_store`. Arrays are released one by one as they are copied into MLX.
+  5. The step's ordinary fetch, in both prefill paths, then hits the promoted entry like any resident one. Exact hits on hybrids replay the restored logits.
+- **Match semantics** are those of the RAM cache. A prefix entry serves any longer prompt. An exact entry serves its own prompt, through the stored logits on a hybrid or a one-token rewind on plain KV. Nothing on SSD is trimmed: a longer stored entry is never chosen, consistent with #183/#184.
+- **Media-keyed entries (#142)** are not spilled (`spill_filter=_ssd_spillable_key`: a key with a negative fingerprint id is dropped on eviction, as before the tier existed). A media request's key exists only after vision preprocessing, which happens inside the step on the event loop, so an off-loop read cannot run for it. Writing entries that no reader can look up is what this patch removes. Media read-back would need the step to defer a selected request across one loop turn; that is not built.
+
+**Upstream:** offerable in part. Upstream has the same write-only MLLM tier; the class-preserving serializer depends on the fork's #137/#184 compat layer.
+
+**Verification:**
+- `tests/test_mllm_ssd_readback.py`: 11 tests (1 skips on mlx-vlm < 0.8).
+  - The old serializers refusing an Inkling layer (the finding above).
+  - Round trips: the vlm hybrid `CacheList` round trip with bf16 logits; a `RotatingKVCache` window plus bf16 KV; the `AttentionSinkKVCache` window and true offset (mlx-vlm 0.8+, Studio venv).
+  - The text tier's format unchanged.
+  - Promotion through the real `MemoryAwarePrefixCache` and `_promote_ssd_candidates`: an evicted hybrid entry comes back with its logits and the next pass does nothing.
+  - Candidate selection: a prefix candidate for a longer prompt with the think suffix stripped; no candidate when RAM already serves as much; no candidate for an oversized entry; media keys not spilled.
+  - The pressure gate.
+- `test_fork_invariants.py::test_193_*` pins the loop hook, the class-preserving flag, the spill filter and a vlm `CacheList` round trip.
+- Full suite: 5810 passed locally (mlx-vlm 0.7.8).
+- **Not run:** a real-server check. No small VLM is cached on the laptop, and the Studio is out of scope for this lane. Pending: `scripts/fork/e2e_*` on a spare port with `--ssd-cache-dir` and a small `--cache-memory-mb` on Inkling (fill, evict, re-send, then check `[ssd_promote]` and `cached_tokens`). Until then, no route should set `--ssd-cache-dir` on an MLLM route.

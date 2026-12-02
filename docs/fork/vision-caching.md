@@ -13,7 +13,7 @@ PATCHES.md #54–#69.*
 | Cache | What it saves | Media requests | Text requests on the route | Live evidence (Studio) |
 |---|---|---|---|---|
 | **Pixel cache** (`vision_embedding_cache.py`, level 1) | Image preprocessing: decode, resize, normalize, tokenize-with-placeholders | **ON** — keyed on sha256(image content) + prompt | n/a | `pixel_cache_hits=1` on both routes; same-image re-ask 0.4 s |
-| **Prefix-KV cache** (`memory_cache.py` `MemoryAwarePrefixCache`, RAM + SSD tier, namespace `mllm-v2`) | The prefill itself (KV reuse) | **ON since #142 (phase B)** for glm4v/gemma4/mistral3/qwen3_5, keyed on image content; phase A (off) for other arches, video, audio, URL images | **ON** | GLM route, 2.2 K-token text prompt repeated: 5.4 s → **1.0 s, hit, `tokens_saved=2189`** |
+| **Prefix-KV cache** (`memory_cache.py` `MemoryAwarePrefixCache`, RAM + SSD tier, namespace `mllm-v3` since #193: text-only keys spilled and read back, media keys RAM-only) | The prefill itself (KV reuse) | **ON since #142 (phase B)** for glm4v/gemma4/mistral3/qwen3_5, keyed on image content; phase A (off) for other arches, video, audio, URL images | **ON** | GLM route, 2.2 K-token text prompt repeated: 5.4 s → **1.0 s, hit, `tokens_saved=2189`** |
 | **Encoding cache** (`vision_embedding_cache.py`, level 2) | Full vision-tower forward output | Present in the module but not exercised by the batched serve path (`encoding_cache_hits/misses` stay 0) | n/a | all status snapshots show 0/0 |
 | **Batched system-KV** (`batched_system_kv.py`, #29–#40) | Text-fleet KV bag + SSD | *Not used by the MLLM branch at all* | *ditto* | text fleet (19 routes) unchanged |
 

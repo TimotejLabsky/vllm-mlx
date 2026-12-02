@@ -5189,3 +5189,49 @@ def test_185_dflash_drafter_runs_the_block_driver_and_guards_finishing_rows():
     step = inspect.getsource(mllm_dspark.install_dspark_mllm)
     assert "any(t in batch_gen.stop_tokens for t in pending)" in step
     assert 'reason = "finishing_row"' in step
+
+
+def test_193_mllm_ssd_tier_is_read_back_and_preserves_cache_classes(tmp_path):
+    """The MLLM SSD tier must be read back (before #193 nothing on the MLLM
+    path called check_ssd: every spill was a dead write) and must write
+    class-preserving layers: the text tier's serializers refuse Inkling 2's
+    mlx-vlm CacheList at snapshot and rebuild rotating windows as plain
+    KVCache. A rebase that drops the loop hook or the flag goes red here."""
+    import inspect
+
+    import mlx.core as mx
+
+    from vllm_mlx import mllm_scheduler
+    from vllm_mlx.ssd_cache import (
+        SSDCacheConfig,
+        SSDCacheTier,
+        rebuild_fork_legacy_layers,
+    )
+
+    loop_src = inspect.getsource(mllm_scheduler.MLLMScheduler._process_loop)
+    assert "await self._promote_ssd_candidates(bg)" in loop_src
+    wiring = inspect.getsource(mllm_scheduler.MLLMScheduler._ensure_batch_generator)
+    assert "class_preserving=True" in wiring
+    assert "spill_filter=_ssd_spillable_key" in wiring
+    assert not mllm_scheduler._ssd_spillable_key((1, -5, 2))
+
+    vlm_cache = __import__("pytest").importorskip("mlx_vlm.models.cache")
+    kv = vlm_cache.KVCache()
+    kv.update_and_fetch(mx.ones((1, 1, 3, 4)), mx.ones((1, 1, 3, 4)))
+    arrays = vlm_cache.ArraysCache(1)
+    arrays[0] = mx.ones((1, 2))
+    tier = SSDCacheTier(SSDCacheConfig(cache_dir=str(tmp_path), class_preserving=True))
+    try:
+        tier.start_writer()
+        assert tier.enqueue_spill((1, 2, 3), [vlm_cache.CacheList(kv, arrays)], 64)
+        deadline = time.time() + 10
+        while tier.lookup_ssd((1, 2, 3)) is None and time.time() < deadline:
+            time.sleep(0.02)
+        meta = tier.lookup_ssd((1, 2, 3))
+        layers, _ = tier.read_entry_with_auxiliary((1, 2, 3), meta["file_path"])
+    finally:
+        tier.close()
+    back = rebuild_fork_legacy_layers(layers)[0]
+    assert type(back) is vlm_cache.CacheList
+    assert [type(c) for c in back.caches] == [vlm_cache.KVCache, vlm_cache.ArraysCache]
+    assert back.caches[0].offset == 3

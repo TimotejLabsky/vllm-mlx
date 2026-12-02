@@ -958,6 +958,30 @@ def _quantize_cache(cache: list[Any], bits: int = 8, group_size: int = 64) -> li
     return quantized
 
 
+def _cache_arrays(value: Any, _depth: int = 0) -> list[Any]:
+    """(#193) Every mx.array reachable from a cache list (layers, their
+    state, nested containers), for one ``mx.eval``."""
+    import mlx.core as mx
+
+    if isinstance(value, mx.array):
+        return [value]
+    if _depth > 8 or value is None or isinstance(value, (str, bytes, int, float)):
+        return []
+    if isinstance(value, (list, tuple)):
+        out = []
+        for v in value:
+            out.extend(_cache_arrays(v, _depth + 1))
+        return out
+    if isinstance(value, dict):
+        return _cache_arrays(list(value.values()), _depth + 1)
+    from .cache_state_compat import legacy_state
+
+    try:
+        return _cache_arrays(legacy_state(value), _depth + 1)
+    except Exception:
+        return []
+
+
 def _persistable_auxiliary(auxiliary: dict[str, Any] | None) -> dict[str, Any]:
     """The mx-array values of an entry's auxiliary data (#184): what
     ``save_to_disk`` writes to the entry's ``_aux`` sidecar."""
@@ -1301,6 +1325,8 @@ class MemoryAwarePrefixCache:
 
         # Optional SSD cold tier (set via set_ssd_tier())
         self._ssd_tier = None
+        # (#193) Keys the tier must not receive (None = spill everything).
+        self._ssd_spill_filter: Callable[[tuple[int, ...]], bool] | None = None
 
         logger.info(
             f"MemoryAwarePrefixCache initialized: "
@@ -1843,13 +1869,27 @@ class MemoryAwarePrefixCache:
             self._stats.current_memory_bytes = self._current_memory
 
         # Spill to SSD tier if available
-        if self._ssd_tier is not None:
-            self._ssd_tier.enqueue_spill(tokens_key, entry.cache, entry.memory_bytes)
+        spilled = self._ssd_tier is not None and (
+            self._ssd_spill_filter is None or self._ssd_spill_filter(tokens_key)
+        )
+        if spilled:
+            if entry.auxiliary and getattr(self._ssd_tier, "class_preserving", False):
+                # (#193) a hybrid's exact hit needs its stored last_logits
+                self._ssd_tier.enqueue_spill(
+                    tokens_key,
+                    entry.cache,
+                    entry.memory_bytes,
+                    auxiliary=entry.auxiliary,
+                )
+            else:
+                self._ssd_tier.enqueue_spill(
+                    tokens_key, entry.cache, entry.memory_bytes
+                )
 
         logger.debug(
             f"[lru_evict:{evict_reason}] removed {len(tokens_key)} tokens, "
             f"freed {entry.memory_bytes / _BYTES_PER_MB:.2f}MB"
-            f"{'  (spilled to SSD)' if self._ssd_tier is not None else ''}"
+            f"{'  (spilled to SSD)' if spilled else ''}"
         )
 
     def remove(self, tokens: list[int], *, include_ssd: bool = False) -> bool:
@@ -1934,17 +1974,86 @@ class MemoryAwarePrefixCache:
         """Check if tokens are cached."""
         return tuple(tokens) in self._entries
 
-    def set_ssd_tier(self, ssd_tier) -> None:
+    def set_ssd_tier(self, ssd_tier, *, spill_filter=None) -> None:
         """Attach an SSD cache tier for eviction spilling.
 
         When set, evicted entries are spilled to SSD instead of discarded.
 
         Args:
             ssd_tier: An SSDCacheTier instance (or None to disable).
+            spill_filter: (#193) ``key -> bool``; a key it rejects is
+                dropped on eviction instead of spilled (keys no reader can
+                ever promote back must not be written).
         """
         self._ssd_tier = ssd_tier
+        self._ssd_spill_filter = spill_filter
         if ssd_tier is not None:
             logger.info("[memory_cache] SSD tier attached for eviction spilling")
+
+    def resident_match_length(self, tokens: list[int]) -> int:
+        """(#193) Tokens a resident entry would serve for ``tokens``,
+        read-only (no LRU touch, no stats): the longest resident key that
+        is a prefix of (or equal to) ``tokens``, or, for a trimmable entry,
+        the common prefix with a neighbouring key. Mirrors what
+        :meth:`fetch` can use, so an SSD promotion is attempted only when
+        it serves more than RAM already does."""
+        tokens_key = tuple(tokens)
+        with self._memory_lock:
+            if tokens_key in self._entries:
+                return len(tokens_key)
+            keys = self._sorted_keys
+            idx = bisect.bisect_left(keys, tokens_key)
+            best = 0
+            for i in range(idx - 1, -1, -1):
+                k = keys[i]
+                if len(k) < len(tokens_key) and tokens_key[: len(k)] == k:
+                    best = len(k)
+                    break
+                if k[:1] != tokens_key[:1]:
+                    break
+            for i in (idx - 1, idx):
+                if not 0 <= i < len(keys):
+                    continue
+                k = keys[i]
+                entry = self._entries.get(k)
+                if entry is None or _has_non_trimmable_layer(entry.cache):
+                    continue
+                n = min(len(k), len(tokens_key))
+                lcp = 0
+                while lcp < n and k[lcp] == tokens_key[lcp]:
+                    lcp += 1
+                if lcp >= self._config.min_prefix_tokens:
+                    best = max(best, lcp)
+            return best
+
+    def promote_entry(
+        self,
+        tokens: list[int],
+        cache: list[Any],
+        auxiliary: dict[str, Any] | None = None,
+    ) -> bool:
+        """(#193) Publish an entry rebuilt from the SSD tier.
+
+        Its arrays are freshly built from disk and owned by nobody else, so
+        unlike :meth:`store` it is published without the detach copy (one
+        entry-sized copy less while memory is tightest). With KV
+        quantization on, it goes through :meth:`prepare_store` so the
+        resident entry has the same form as every other one."""
+        import mlx.core as mx
+
+        if self._config.kv_quantize:
+            entry = self.prepare_store(tokens, cache, auxiliary)
+            if entry is None:
+                return False
+            return self.commit_prepared(entry, evict_prefixes=False)
+        if len(tokens) < self._config.min_prefix_tokens:
+            return False
+        mx.eval(*_cache_arrays(cache), *_cache_arrays(list((auxiliary or {}).values())))
+        entry = _CacheEntry.create(tokens, cache, auxiliary or None)
+        if entry.memory_bytes > self._max_memory:
+            self._stats.store_rejections += 1
+            return False
+        return self.commit_prepared(entry, evict_prefixes=False)
 
     def check_ssd(self, tokens: list[int]) -> dict | None:
         """Check if tokens have an SSD cache hit (without reading data).

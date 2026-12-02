@@ -3346,6 +3346,110 @@ class MLLMBatchGenerator:
                         f"Failed to store prefix cache for {req.request_id}: {type(e).__name__}: {e}"
                     )
 
+    # ------------------------------------------------------------------
+    # (#193) SSD read-back: RAM miss -> SSD lookup -> off-loop read ->
+    # rebuild + publish into RAM, before the step that fetches it. The
+    # scheduler drives it (mllm_scheduler._promote_ssd_candidates); the
+    # ordinary fetch path then hits the promoted entry like any other.
+    # ------------------------------------------------------------------
+
+    def ssd_promotion_candidate(self, req: MLLMBatchRequest) -> Optional[dict]:
+        """The SSD entry worth promoting for ``req``, or ``None``. Cheap:
+        SQLite and the resident key index only, no data read.
+
+        Text-only keys only: a media request's key exists only after its
+        vision preprocessing, inside the step, so its entries are never
+        spilled (``ssd_spill_filter``). The candidate must serve more tokens
+        than resident entries do, be no longer than the lookup key unless
+        it is the exact key (a hybrid replays its stored logits; a longer
+        prefix would need trimming a recurrent layer cannot do), and fit
+        the RAM budget at all."""
+        pc = self.prefix_cache
+        tier = getattr(pc, "_ssd_tier", None)
+        if tier is None or not is_text_only_prefix_cache_request(req):
+            return None
+        key = self._prefix_cache_key(req)
+        if not key:
+            return None
+        S = getattr(self, "_think_suffix_len", 0)
+        lookup_ids = key[:-S] if S > 0 else key
+        resident = max(
+            pc.resident_match_length(lookup_ids),
+            len(key) if key in pc else 0,
+        )
+        cand = tier.lookup_ssd(tuple(key))
+        if cand is not None:
+            cand = dict(cand, match_type="exact", matched_key=tuple(key))
+        else:
+            cand = pc.check_ssd(lookup_ids)
+        if cand is None:
+            return None
+        matched = len(cand["matched_key"])
+        if matched <= resident or matched < pc._config.min_prefix_tokens:
+            return None
+        if cand["memory_bytes"] > pc._max_memory:
+            logger.info(
+                "[ssd_promote] request=%s entry of %.1fMB exceeds the cache "
+                "budget %.1fMB; not promoted",
+                req.request_id[:12],
+                cand["memory_bytes"] / 2**20,
+                pc._max_memory / 2**20,
+            )
+            return None
+        return cand
+
+    def ssd_promotion_allowed(self, nbytes: int) -> bool:
+        """Memory gate for one promotion: refused while over the #48
+        watermark, or when the read (host copy, then its MLX copy) would
+        take active memory past the watermark threshold (or the device's
+        recommended working set when no watermark is armed)."""
+        pressure = getattr(self, "_pressure", None)
+        if pressure is None:
+            return True
+        if pressure.under_pressure():
+            return False
+        limit = pressure.threshold_bytes() or pressure.ceiling_bytes()
+        if not limit:
+            return True
+        try:
+            active = mx.get_active_memory()
+        except Exception:
+            return True
+        return active + 2 * nbytes <= limit
+
+    def promote_ssd_entry(
+        self,
+        req: MLLMBatchRequest,
+        cand: dict,
+        layer_dicts: list,
+        aux_np: dict,
+    ) -> bool:
+        """MLX-thread half of a promotion: rebuild the spilled classes and
+        publish them under the entry's key. False (logged) when the entry
+        cannot be rebuilt exactly or the cache refuses it."""
+        from .ssd_cache import rebuild_fork_legacy_layers
+
+        matched_key = list(cand["matched_key"])
+        try:
+            cache = rebuild_fork_legacy_layers(layer_dicts)
+            auxiliary = {}
+            for name, (arr, dt) in aux_np.items():
+                value = mx.array(arr)
+                if dt:
+                    value = value.astype(getattr(mx, dt))
+                auxiliary[name] = value
+        except Exception as exc:
+            logger.warning(
+                "[ssd_promote] request=%s rebuild failed: %s: %s",
+                req.request_id[:12],
+                type(exc).__name__,
+                exc,
+            )
+            return False
+        if self._has_empty_rotating_cache(cache):
+            return False
+        return bool(self.prefix_cache.promote_entry(matched_key, cache, auxiliary))
+
     def get_prefill_progress(self, request_id: str) -> Optional[Tuple[int, int]]:
         """Return (processed_tokens, total_tokens) or None."""
         return self._prefill_progress.get(request_id)

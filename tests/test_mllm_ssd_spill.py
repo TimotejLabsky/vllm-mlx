@@ -44,15 +44,16 @@ def _install_fakes(monkeypatch, prefix_cache_obj):
             self.reconciled = True
 
     class FakeTierConfig:
-        def __init__(self, cache_dir=None, max_size_gb=10.0):
+        def __init__(self, cache_dir=None, max_size_gb=10.0, class_preserving=False):
             self.cache_dir = cache_dir
             self.max_size_gb = max_size_gb
+            self.class_preserving = class_preserving
 
     if prefix_cache_obj is not None:
         monkeypatch.setattr(
             prefix_cache_obj,
             "set_ssd_tier",
-            lambda tier: set_calls.append(tier),
+            lambda tier, spill_filter=None: set_calls.append(tier),
             raising=False,
         )
 
@@ -93,9 +94,11 @@ def test_ssd_tier_attached_when_dir_set(monkeypatch, tmp_path):
 
     assert len(tiers) == 1
     assert tiers[0].started and tiers[0].reconciled
-    # Namespaced subdir ("mllm-v2"): pre-media-guard entries could carry
-    # image-aliased KV and must never promote back after an upgrade.
-    assert tiers[0].config.cache_dir == str(tmp_path / "mllm-v2")
+    # Namespaced subdir ("mllm-v3", #193): pre-media-guard entries could
+    # carry image-aliased KV, and v2 entries were written by the KVCache
+    # serializers the read-back cannot rebuild classes from.
+    assert tiers[0].config.cache_dir == str(tmp_path / "mllm-v3")
+    assert tiers[0].config.class_preserving
     assert tiers[0].config.max_size_gb == 7.0
     assert len(set_calls) == 1
     assert set_calls[0] is tiers[0]
