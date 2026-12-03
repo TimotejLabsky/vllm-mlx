@@ -1,3 +1,8 @@
+> **This fork is frozen.** It stopped on 2026-12-02 at the tag
+> `patch-stack-final`. [`PATCHES.md`](PATCHES.md) is the record of patches
+> #1–#185. Development continues in a successor project, **mlx-loom**
+> (`TimotejLabsky/mlx-loom`), which is private for now.
+
 # vllm-mlx (TimotejLabsky fork)
 
 > ⚠️ **This is a personal fork** of [`waybarrios/vllm-mlx`](https://github.com/waybarrios/vllm-mlx),
